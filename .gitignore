@@ -1,0 +1,21 @@
+# Your datasets stay on your machine
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Training leftovers
+*.db
+*.safetensors

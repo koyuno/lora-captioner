@@ -1,0 +1,132 @@
+# Example AI-Toolkit config: a FLUX.2 [klein] 9B style LoRA trained on a dataset
+# captioned with lora-captioner.
+#
+# - Set folder_path to your captioned dataset (output/<your_dataset> in this repo)
+#   and training_folder to where AI-Toolkit should save the LoRA.
+# - trigger_word replaces the [trigger] placeholder at the start of every caption.
+# - FLUX.2 [klein] 9B weights are released under the FLUX Non-Commercial License.
+
+job: "extension"
+config:
+  name: "odysseus_lora_v1"
+  process:
+    - type: "diffusion_trainer"
+      training_folder: "/path/to/ai-toolkit/output"
+      sqlite_db_path: "./aitk_db.db"
+      device: "cuda"
+      trigger_word: "0dy55eus"
+      performance_log_every: 10
+      network:
+        type: "lora"
+        linear: 128
+        linear_alpha: 64
+        conv: 64
+        conv_alpha: 32
+        lokr_full_rank: true
+        lokr_factor: -1
+        network_kwargs:
+          ignore_if_contains: []
+      save:
+        dtype: "bf16"
+        save_every: 250
+        max_step_saves_to_keep: 4
+        save_format: "diffusers"
+        push_to_hub: false
+      datasets:
+        - folder_path: "/path/to/lora-captioner/output/my_dataset"
+          mask_path: null
+          mask_min_value: 0.1
+          default_caption: ""
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          cache_latents_to_disk: false
+          is_reg: false
+          network_weight: 1
+          resolution:
+            - 512
+            - 768
+            - 1024
+          controls: []
+          shrink_video_to_frames: true
+          num_frames: 1
+          flip_x: false
+          flip_y: false
+          num_repeats: 1
+          control_path_1: null
+          control_path_2: null
+          control_path_3: null
+      train:
+        batch_size: 1
+        bypass_guidance_embedding: false
+        steps: 1500
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: "flowmatch"
+        optimizer: "adamw8bit"
+        timestep_type: "shift"
+        content_or_style: "balanced"
+        optimizer_params:
+          weight_decay: 0.00015
+        unload_text_encoder: false
+        cache_text_embeddings: false
+        lr: 0.000095
+        ema_config:
+          use_ema: false
+          ema_decay: 0.99
+        skip_first_sample: false
+        force_first_sample: false
+        disable_sampling: false
+        dtype: "bf16"
+        diff_output_preservation: false
+        diff_output_preservation_multiplier: 1
+        diff_output_preservation_class: "person"
+        switch_boundary_every: 1
+        loss_type: "mse"
+      logging:
+        log_every: 1
+        use_ui_logger: true
+      model:
+        name_or_path: "black-forest-labs/FLUX.2-klein-base-9B"
+        quantize: true
+        qtype: "qfloat8"
+        quantize_te: true
+        qtype_te: "qfloat8"
+        arch: "flux2_klein_9b"
+        low_vram: false
+        model_kwargs:
+          match_target_res: false
+        compile: false
+        layer_offloading: false
+        layer_offloading_text_encoder_percent: 1
+        layer_offloading_transformer_percent: 1
+      sample:
+        sampler: "flowmatch"
+        sample_every: 250
+        width: 1024
+        height: 1024
+        # New subjects in the trained style. Configs the app makes use your own captions here.
+        samples:
+          - prompt: "0dy55eus, Medium Shot Three Quarter Left of a woman reading a book at a café table by a window."
+            control_path_1: ""
+          - prompt: "0dy55eus, Wide Shot Frontal of a lighthouse on a rocky headland under a cloudy sky."
+            control_path_1: ""
+          - prompt: "0dy55eus, Full Body Shot Profile Left of a red fox walking through snow between pine trees."
+            control_path_1: ""
+          - prompt: "0dy55eus, Close Up Top Down of a bowl of ramen with a soft-boiled egg and sliced green onions."
+            control_path_1: ""
+          - prompt: "0dy55eus, Wide Shot Low Angle of a city street at night, with a tram passing between tall buildings."
+            control_path_1: ""
+          - prompt: "0dy55eus, Medium Shot Frontal of an old man playing a cello in an empty concert hall."
+            control_path_1: ""
+        neg: ""
+        seed: 1234
+        walk_seed: true
+        guidance_scale: 4
+        sample_steps: 8
+        num_frames: 1
+        fps: 1
+meta:
+  name: "[name]"
+  version: "1.0"
