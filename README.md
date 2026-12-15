@@ -1,6 +1,6 @@
 # lora-captioner
 
-Caption LoRA training images with a vision model on your own computer ([Ollama](https://ollama.com)) or online (Claude), and have Claude check the captions if you like.
+Caption LoRA training images with a vision model on your own computer ([Ollama](https://ollama.com)), or online with the AI agent you already use (Claude Code, Gemini CLI or Antigravity CLI) or the Claude API. Another model can check the captions against the pictures if you like.
 
 Point it at a folder of images, answer a few questions, and get the same images back with a `.txt` caption beside each one. That's the dataset format [AI-Toolkit](https://github.com/ostris/ai-toolkit), kohya_ss, OneTrainer and most other LoRA trainers read.
 
@@ -16,7 +16,7 @@ In our test on seven images, the plain request gave 28 style and mood words. lor
 
 ## Get started
 
-You need [Python 3.11 or newer](https://www.python.org/downloads/), and something to write the captions: [Ollama](https://ollama.com/download) on your computer, [Claude Code](#with-your-claude-plan-claude-code) with your Claude plan, or the [Claude API](#with-the-claude-api-pay-per-image).
+You need [Python 3.11 or newer](https://www.python.org/downloads/), and something to write the captions: [Ollama](https://ollama.com/download) on your computer, [your AI agent](#with-your-ai-agent-claude-code-gemini-cli-or-antigravity-cli) (Claude Code, Gemini CLI or Antigravity CLI) with your plan, or the [Claude API](#with-the-claude-api-pay-per-image).
 
 1. Get this repo: `git clone https://github.com/koyuno/lora-captioner.git`, or **Code → Download ZIP** on GitHub.
 2. Open it:
@@ -34,7 +34,7 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/), and somethin
 ? Who should write the captions? A model on this computer (Ollama)
 ? Which model should write the captions? qwen3.8:27b
 ? Who should check the captions? Claude Code, with your Claude plan
-? Which Claude model should check the captions? Claude Haiku
+? Which model should Claude Code use? Claude Haiku
 ? How should each caption start? [trigger] placeholder, AI-Toolkit fills it in (recommended)
 
   Ready to caption 48 images
@@ -79,7 +79,7 @@ python3 describe_images.py --help  # the command line, for scripts and agents
 | `describe_images.py` | The command line |
 | `captioner.py` | The engine both use: guides, captioning, checking, saved settings |
 | `online.py` | Claude, through the Claude API |
-| `claude_code.py` | Opens Claude Code with your Claude plan, with the job typed in |
+| `agents.py` | Opens your AI agent (Claude Code, Gemini CLI or Antigravity CLI) with the job |
 | `guides/` | The built-in caption guides |
 | `skills/lora-captioner/` | The agent skill |
 | `start.bat`, `start.command`, `start.sh` | Launchers: set up `.venv` the first time, then open the app |
@@ -112,7 +112,7 @@ python3 describe_images.py --input ~/Desktop/odysseus --checker claude --check-m
 | `--input DIR` | `input/` | A folder of images, or a folder of dataset folders |
 | `--output DIR` | next to the images | Where the captioned copy goes |
 | `--dataset NAME` | all | Caption only this folder inside `--input` |
-| `--writer local\|claude` | `local` | Who writes the captions: Ollama on this computer, or the Claude API. (Claude Code with your plan works from the app.) |
+| `--writer local\|claude` | `local` | Who writes the captions: Ollama on this computer, or the Claude API. (Your AI agent works from the app.) |
 | `--model NAME` | `qwen2.5vl:7b`, or `claude-opus-5-5` for Claude | The writer's model |
 | `--checker none\|claude` | `none` | Who checks the captions against the images afterwards |
 | `--check-model NAME` | `claude-opus-5-5` | The checker's model |
@@ -143,6 +143,8 @@ check_model = "claude-haiku-5-5"
 trigger = "[trigger]"
 ```
 
+`writer` is `local`, `claude-code`, `gemini-cli`, `antigravity` or `claude` (the Claude API). `checker` is `none` or any of those but `local`.
+
 ## Models
 
 Any Ollama model that can read images works; browse them on [ollama.com](https://ollama.com/search?c=vision). `qwen2.5vl:7b` is the default download (6 GB). The app lists the models you have, biggest first.
@@ -151,26 +153,32 @@ Bigger models write noticeably better captions. In our test, `qwen3.8:27b` flagg
 
 Having a second local model check the captions didn't pay off in testing: the same model approved its own mistakes, and a bigger one took as long as letting it write in the first place. That's why checking is done online.
 
-## Claude, online
+## Online
 
-Claude can write the captions, check them, or both. To check, Claude looks at every image again next to its caption, and fixes only what's wrong.
+An online model can write the captions, check them, or both. To check, it looks at every image again next to its caption, and fixes only what's wrong.
 
 In our test, Claude Haiku checked the seven captions from `qwen2.5vl:7b` in 15 seconds and fixed all six mistakes we'd found: a full-body shot called a close-up, a high angle called top-down, a miscounted tool rack, a bow described as aimed, "low-poly" slipping in, and a beard described as "no facial hair". Captions from a strong model mostly got an OK or a small edit.
 
-There are two ways to use Claude.
+There are two ways: the AI agent you already use, with your plan, or the Claude API, paid per image.
 
-### With your Claude plan (Claude Code)
+### With your AI agent (Claude Code, Gemini CLI or Antigravity CLI)
 
-If you have [Claude Code](https://claude.com/claude-code) and a Claude plan, choose **Claude Code, with your Claude plan**. When it's time, the app opens Claude Code right there in your terminal, in the captioned folder, with this repo's skill loaded and the job already typed in. You watch it work, then type `/exit` to come back to the app's results.
+Choose your agent, and when it's time, the app opens it right there in your terminal, in the captioned folder, and asks it to do the job the app wrote to `lora-captioner-job.md` there. You watch it work, then type `/exit` to come back to the app's results. The job file is removed afterwards.
 
-- The first time in a folder, Claude Code asks whether you trust it. Press the down arrow to pick **Yes, I trust this folder**, then Enter (the highlighted answer is No).
-- It writes the caption files without asking each time, and it has no shell: it can only read and edit files in that folder.
-- It uses your plan's usage. For big folders it splits the images across subagents.
-- It's your own Claude Code session. The app never calls Claude in the background with your plan; Anthropic doesn't allow third-party tools to do that.
+| Agent | Uses | The first time in a folder |
+|---|---|---|
+| [Claude Code](https://claude.com/claude-code) | Your Claude plan, with the model you pick: Opus, Sonnet or Haiku | It asks whether you trust the folder. Press the down arrow to pick **Yes, I trust this folder**, then Enter (the highlighted answer is No). |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | Your Google account, with the model you chose in Gemini CLI | Nothing to answer: the app trusts the captions folder for that session only. |
+| [Antigravity CLI](https://antigravity.google) | Your Google account, with the model you chose in Antigravity | It asks whether you trust the folder. Press Enter (**Yes, I trust this folder** is highlighted). |
+
+- The agent writes the caption files without asking each time, and its terminal commands are turned off: it can only read and edit files.
+- It uses your plan's usage. For big folders, it splits the images across subagents where it can.
+- One agent can check another's captions. In our test, Antigravity checked three captions Claude Haiku had written in Claude Code and fixed two real mistakes: pointed ears called a horn, and a second horse head left out.
+- It's your own session of the agent. The app never runs an agent in the background with your plan; Anthropic doesn't allow third-party tools to do that.
 
 ### With the Claude API (pay per image)
 
-Choose **Claude API** for a run that needs no watching, or if you don't use Claude Code. Online models work on four images at a time.
+Choose **Claude API** for a run that needs no watching, or if you don't use an agent. It works on four images at a time.
 
 | Model | Writing 100 images | Checking 100 images |
 |---|---|---|
@@ -185,7 +193,9 @@ It needs a Claude API sign-in, which is separate from a Claude plan:
 - **Sign in:** `ant auth login` (on macOS, install it with `brew install anthropics/tap/ant`), or
 - **API key:** create one at [platform.claude.com](https://platform.claude.com/keys/api-keys) and set `ANTHROPIC_API_KEY`. The app can also take a pasted key and remember it for you, readable only by you.
 
-Max, Ultra and Team plans include monthly API credits. Either way, images you caption or check with Claude are sent to Anthropic. Gemini and OpenAI are next.
+Max, Ultra and Team plans include monthly API credits.
+
+Whichever way you choose, images you caption or check online are sent to the service you use: Anthropic for Claude Code and the Claude API, Google for Gemini CLI and Antigravity.
 
 ## Training with AI-Toolkit
 
