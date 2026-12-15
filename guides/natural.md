@@ -1,6 +1,6 @@
 # Natural language captions
 
-Short, plain captions of two to four sentences. A good fit for most models that read natural-language prompts, such as FLUX, Qwen-Image, SD 3.5 and Wan.
+Short, plain captions of two to four sentences. A good fit for most models that read natural-language prompts, such as FLUX.1, SDXL, SD 3.5, Wan and LTX.
 
 ## Write
 

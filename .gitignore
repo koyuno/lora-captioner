@@ -19,3 +19,10 @@ Thumbs.db
 # Training leftovers
 *.db
 *.safetensors
+
+# Your saved settings and guides stay on your machine
+presets.toml
+my-guides/
+*_captioned/
+.pytest_cache/
+*_ai-toolkit.yaml

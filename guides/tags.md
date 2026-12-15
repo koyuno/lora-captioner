@@ -18,4 +18,4 @@ Comma-separated tags in the Danbooru style, for models trained on tags, such as 
 
 1girl, solo, long hair, black hair, red eyes, white shirt, black skirt, pleated skirt, sitting, on bench, crossed legs, holding book, looking at viewer, smile, park, tree, autumn leaves, falling leaves, outdoors, full body
 
-no humans, sword, planted sword, stone floor, ruins, broken pillar, ivy, sunlight, light rays, dust, indoors, wide shot
+no humans, cat, sleeping, on windowsill, potted plant, curtains, window, rain, water drop, indoors, morning, from side

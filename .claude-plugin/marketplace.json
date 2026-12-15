@@ -1,0 +1,14 @@
+{
+  "name": "lora-captioner",
+  "description": "Caption LoRA training images with a local vision model or with Claude itself.",
+  "owner": {
+    "name": "koyuno"
+  },
+  "plugins": [
+    {
+      "name": "lora-captioner",
+      "source": "./",
+      "description": "Caption LoRA training images and check the captions against the pictures."
+    }
+  ]
+}

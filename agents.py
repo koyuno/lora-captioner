@@ -1,0 +1,149 @@
+"""The AI agent the user already has, with their own plan: Claude Code.
+
+The app writes the job to a file in the captions folder, then opens the agent in this terminal,
+in that folder, and asks it to do the job. The user watches it work and types /exit to come back.
+It's the user's own session of the agent's own, unmodified app, signed in their own way; the app
+never sees the sign-in. The app never runs an agent in the background with someone's plan
+(Anthropic doesn't let other apps route requests through a Claude plan), and people should see
+what runs on their plan. (To caption without watching, use the Claude API: see online.py.)
+
+Every agent may edit files in the folder without asking, and none can run terminal commands, so
+all it can do is look at the images and write their captions. For Claude Code that means no Bash
+and no PowerShell (which Windows turns on by itself); a Bash rule also covers its Monitor tool.
+"""
+
+from __future__ import annotations
+
+import shutil
+import signal
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from captioner import CaptionError, trigger_prefix
+
+JOB_FILE = "lora-captioner-job.md"  # in the captions folder while the agent works
+REQUEST = f"Do the captioning job in {JOB_FILE} in this folder. Its settings are final, so don't ask about them."
+GROUP_SIZE = 10  # images per subagent in big folders, so the agent's own context stays small
+EXIT_LINE = "Type /exit to go back to lora-captioner."
+
+
+@dataclass(frozen=True)
+class Agent:
+    name: str
+    program: str
+    account: str  # what it runs on
+    trust: str  # what to press when it asks whether you trust the folder
+    flags: tuple[str, ...]  # edits in the folder need no asking, and there's no terminal
+    models: dict[str, tuple[str, str]]  # the name the agent knows a model by: (its name here, a note)
+    default_model: str
+
+
+AGENTS = {
+    "claude-code": Agent(
+        "Claude Code", "claude", "your Claude plan",
+        'press the down arrow to pick "Yes, I trust this folder", then Enter',
+        ("--disallowedTools", "Bash", "PowerShell", "--permission-mode", "acceptEdits"),
+        {"opus": ("Claude Opus", "most accurate"),
+         "sonnet": ("Claude Sonnet", ""),
+         "haiku": ("Claude Haiku", "fastest, uses the least of your plan")},
+        "opus",
+    ),
+}
+# Not Antigravity or other Google agents: Google's terms forbid "using AI-generated content from our
+# services to develop machine learning models", and these captions exist to train a LoRA.
+
+
+def installed(kind: str) -> bool:
+    return shutil.which(AGENTS[kind].program) is not None
+
+
+def model_name(kind: str, model: str) -> str:
+    return AGENTS[kind].models.get(model, (model, ""))[0]
+
+
+def _rules(guide: str, instruction: str) -> str:
+    rules = f"<guide>\n{guide.strip()}\n</guide>"
+    if instruction.strip():
+        rules += f"\n\n<extra_instructions>\n{instruction.strip()}\n</extra_instructions>"
+    return rules
+
+
+def _split_note(count: int) -> str:
+    if count <= 20:
+        return ""
+    return (f" There are {count} images: if you can, split them into groups of about {GROUP_SIZE} and give each "
+            "group to a subagent with these same instructions, so your own context stays small.")
+
+
+def write_job(images: list[str], guide: str, instruction: str, trigger: str) -> str:
+    prefix = trigger_prefix(trigger)
+    start = f'starting with "{prefix}"' if prefix else "with nothing before the caption"
+    if "[trigger]" in prefix:
+        start += " (write [trigger] as it is: the trainer puts the trigger word there)"
+    return (
+        f"# Caption {len(images)} images\n\n"
+        f"Caption these images in this folder: {', '.join(images)}\n\n"
+        "For each image, look at it, write its caption following the guide below (the extra instructions win "
+        "where they disagree), and save it next to the image as a .txt file with the same name: one line, "
+        f"{start}. Keep the captions consistent: the same structure, and the same words for the same things. "
+        "Use your file tools to look at the images and write the files; terminal commands are turned off."
+        f"{_split_note(len(images))}\n\n"
+        f"{_rules(guide, instruction)}\n\n"
+        f"When every image has its caption, say how many you wrote, then end with this line: {EXIT_LINE}\n"
+    )
+
+
+def check_job(images: list[str], guide: str, instruction: str, trigger: str) -> str:
+    prefix = trigger_prefix(trigger)
+    keep = f' and keep "{prefix}" at the start' if prefix else ""
+    return (
+        f"# Check {len(images)} captions\n\n"
+        "Check these images in this folder against their captions (the .txt file with the same name): "
+        f"{', '.join(images)}\n\n"
+        "Look at every image next to its caption. If the caption is wrong (the subject, how many there are, the "
+        "shot size, the angle, positions, actions, details that are not in the image, or words the guide says to "
+        f"leave out), fix its .txt file: change only what is wrong{keep}. Leave correct captions as they are. "
+        "Use your file tools to look at the images and edit the files; terminal commands are turned off."
+        f"{_split_note(len(images))}\n\n"
+        "The captions were written to follow this guide (the extra instructions win where they disagree):\n\n"
+        f"{_rules(guide, instruction)}\n\n"
+        f"When you're done, list the captions you changed, then end with this line: {EXIT_LINE}\n"
+    )
+
+
+def command(kind: str, model: str) -> list[str]:
+    """The command that opens the agent with the request typed in."""
+    agent = AGENTS[kind]
+    line = [shutil.which(agent.program) or agent.program, *agent.flags]
+    if model:
+        line += ["--model", model]
+    return line + [REQUEST]
+
+
+def open_session(kind: str, job: str, folder: Path, model: str = "") -> int:
+    """Open the agent in this terminal, in `folder`, with the job ready. Returns when the user exits it."""
+    job_file = folder / JOB_FILE
+    job_file.write_text(job, encoding="utf-8")
+    try:
+        try:
+            process = subprocess.Popen(command(kind, model), cwd=folder)
+        except OSError as error:
+            raise CaptionError(f"{AGENTS[kind].name} didn't open: {error}") from error
+        # While the agent runs, Ctrl+C is for the agent (to stop what it's doing), not for the app.
+        # If the terminal is closed, stop too, but tidy up first.
+        handlers = {signal.SIGINT: signal.SIG_IGN}
+        if hasattr(signal, "SIGHUP"):  # not on Windows
+            handlers[signal.SIGHUP] = _closed
+        previous = {number: signal.signal(number, handler) for number, handler in handlers.items()}
+        try:
+            return process.wait()
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+    finally:
+        job_file.unlink(missing_ok=True)
+
+
+def _closed(number, frame):
+    raise SystemExit(128 + number)

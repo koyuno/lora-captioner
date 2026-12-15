@@ -1,186 +1,168 @@
 #!/usr/bin/env python3
-"""Caption LoRA training images with a local vision model running in Ollama.
+"""lora-captioner from the command line, for scripts and agents.
 
-Every image in input/<dataset>/ is copied to output/<dataset>/ together with a .txt
-file of the same name that holds its caption. Run with --help to see all options.
+For the guided version that asks questions instead, run app.py (or double-click start).
+Run with --help to see all options.
 """
 
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 from pathlib import Path
 
-import ollama
-from tqdm import tqdm
+import agents
+import captioner as cap
+import online
 
-ROOT = Path(__file__).resolve().parent
-GUIDES_DIR = ROOT / "guides"
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-
-DEFAULT_MODEL = "qwen2.5vl:7b"
-DEFAULT_GUIDE = "flux2"
-# AI-Toolkit replaces [trigger] with the trigger_word from its training config.
-DEFAULT_TRIGGER = "[trigger]"
-
-BASE_PROMPT = (
-    "You write captions for the images in a LoRA training dataset. "
-    "Follow the captioning guide below. If extra instructions are given, they take priority over the guide.\n"
-    "Reply with the caption only: no preamble, no quotes, no markdown and no line breaks. "
-    "Do not add a trigger word or token; one is added automatically."
-)
-# The guide stays in the system prompt so Ollama can reuse it across images; this
-# reminder made small models (qwen2.5vl:7b) keep to the guide's length and leave-out list.
-USER_PROMPT = (
-    "Write the caption for this image. "
-    "Follow the guide exactly, including its length and everything it says to leave out."
-)
-
-
-def builtin_guides() -> list[str]:
-    return sorted(path.stem for path in GUIDES_DIR.glob("*.md"))
+DEFAULT_MODELS = {"local": cap.DEFAULT_MODEL, "claude": online.DEFAULT_CLAUDE}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Caption LoRA training images with a local Ollama vision model.",
+        description="Caption LoRA training images with a vision model on this computer (Ollama) or online (Claude).",
+        epilog="For a guided version that asks questions instead, run: python3 app.py",
     )
     parser.add_argument(
-        "--input", type=Path, default=ROOT / "input",
-        help="folder that holds your dataset folders, or one folder of images (default: input/)",
+        "--preset", help="use settings saved by the app (in presets.toml); the other options override them",
     )
     parser.add_argument(
-        "--output", type=Path, default=ROOT / "output",
-        help="where captioned datasets are written (default: output/)",
+        "--input", type=Path,
+        help="a folder of images, or a folder of dataset folders (default: input/)",
+    )
+    parser.add_argument(
+        "--output", type=Path,
+        help="where the captioned copy goes (default: <folder>_captioned next to a folder of images, "
+             "or output/ for dataset folders)",
     )
     parser.add_argument("--dataset", help="caption only this folder inside --input")
     parser.add_argument(
-        "--model", default=DEFAULT_MODEL,
-        help=f"Ollama model that can read images (default: {DEFAULT_MODEL})",
+        "--writer", choices=["local", "claude"],
+        help="who writes the captions: local (Ollama on this computer, the default) or claude (the Claude API)",
     )
     parser.add_argument(
-        "--guide", default=DEFAULT_GUIDE,
-        help=f"built-in guide ({', '.join(builtin_guides())}) or the path to your own guide file "
-             f"(default: {DEFAULT_GUIDE})",
+        "--model",
+        help=f"the writer's model (default: {cap.DEFAULT_MODEL} for local, {online.DEFAULT_CLAUDE} for claude)",
     )
     parser.add_argument(
-        "--instruction", default="",
-        help="extra directions for the model; they take priority over the guide",
+        "--checker", choices=["none", "claude"],
+        help="who checks the captions against the images afterwards: none (the default) or claude",
     )
+    parser.add_argument("--check-model", help=f"the checker's model (default: {online.DEFAULT_CLAUDE})")
     parser.add_argument(
-        "--trigger", default=DEFAULT_TRIGGER,
+        "--guide",
+        help=f"built-in guide ({', '.join(cap.builtin_guides())}) or the path to your own guide file "
+             f"(default: {cap.DEFAULT_GUIDE})",
+    )
+    parser.add_argument("--instruction", help="extra directions for the model; they take priority over the guide")
+    parser.add_argument(
+        "--trigger",
         help='text put before every caption, followed by ", "; use --trigger="" for none (default: [trigger])',
     )
     parser.add_argument(
-        "--overwrite", action="store_true",
-        help="write new captions even where a .txt already exists",
+        "--overwrite", action="store_true", help="write new captions even where a .txt already exists",
     )
     return parser.parse_args(argv)
 
 
-def load_guide(value: str) -> str:
-    """Read a built-in guide by name, or any guide file by path."""
-    builtin = GUIDES_DIR / f"{value}.md"
-    path = builtin if builtin.is_file() else Path(value).expanduser()
-    if not path.is_file():
-        sys.exit(
-            f"Guide '{value}' not found. Built-in guides: {', '.join(builtin_guides())}. "
-            "Or give the path to your own guide file."
-        )
-    return path.read_text(encoding="utf-8").strip()
-
-
-def build_system_prompt(guide: str, instruction: str) -> str:
-    prompt = f"{BASE_PROMPT}\n\n<guide>\n{guide}\n</guide>"
-    if instruction.strip():
-        prompt += f"\n\n<extra_instructions>\n{instruction.strip()}\n</extra_instructions>"
-    return prompt
-
-
-def list_images(folder: Path) -> list[Path]:
-    return sorted(f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS)
-
-
-def find_datasets(input_dir: Path, dataset: str | None) -> list[Path]:
-    if dataset:
-        folder = input_dir / dataset
+def plan_jobs(args: argparse.Namespace, preset: cap.Settings | None) -> list[tuple[Path, Path]]:
+    """Which folders to caption, as (images folder, output folder) pairs."""
+    default_input = cap.ROOT / "input"
+    if preset is not None and args.input is None and not args.dataset:
+        images = preset.images_dir
+        return [(images, args.output or cap.output_dir_for(images))]
+    input_dir = args.input or default_input
+    if args.dataset:
+        folder = input_dir / args.dataset
         if not folder.is_dir():
-            sys.exit(f"Dataset folder '{folder}' not found.")
-        return [folder]
+            raise cap.CaptionError(f"Dataset folder '{folder}' not found.")
+        return [(folder, (args.output or cap.ROOT / "output") / folder.name)]
     if not input_dir.is_dir():
-        sys.exit(f"Input folder '{input_dir}' not found.")
+        raise cap.CaptionError(f"Input folder '{input_dir}' not found.")
     folders = sorted(d for d in input_dir.iterdir() if d.is_dir())
     if folders:
-        return folders
-    if list_images(input_dir):
-        return [input_dir]  # --input points straight at a folder of images
-    sys.exit(f"No dataset folders in '{input_dir}'. Put each dataset in its own folder, e.g. input/my_style/.")
-
-
-def check_model(client: ollama.Client, model: str) -> bool:
-    """Exit with a clear message if Ollama or the model can't be used. Return whether the model can think."""
-    try:
-        capabilities = client.show(model).capabilities or []
-    except ConnectionError:
-        sys.exit("Can't reach Ollama. Start the Ollama app (or run `ollama serve`) and try again.")
-    except ollama.ResponseError as error:
-        if error.status_code == 404:
-            sys.exit(f"Model '{model}' isn't downloaded yet. Run: ollama pull {model}")
-        sys.exit(f"Ollama error: {error.error}")
-    if capabilities and "vision" not in capabilities:
-        sys.exit(f"Model '{model}' can't read images. Use a vision model, e.g.: ollama pull {DEFAULT_MODEL}")
-    return "thinking" in capabilities
-
-
-def caption_image(client: ollama.Client, model: str, system_prompt: str, image: Path, think: bool | None) -> str:
-    response = client.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": USER_PROMPT, "images": [image.read_bytes()]},
-        ],
-        think=think,
+        return [(folder, (args.output or cap.ROOT / "output") / folder.name) for folder in folders]
+    if cap.list_images(input_dir):  # a single folder of images
+        default_output = cap.ROOT / "output" if input_dir.resolve() == default_input else cap.output_dir_for(input_dir)
+        return [(input_dir, args.output or default_output)]
+    raise cap.CaptionError(
+        f"No images or dataset folders in '{input_dir}'. Put each dataset in its own folder, e.g. input/my_style/."
     )
-    return response.message.content.strip()
+
+
+def pick_model(kind: str, given: str | None, saved_kind: str, saved_model: str) -> str:
+    """The model named on the command line, else the saved one if it's for the same kind, else the default."""
+    if given:
+        return given
+    if kind == saved_kind and saved_model:
+        return saved_model
+    return DEFAULT_MODELS.get(kind, "")
+
+
+def caption_jobs(jobs, writer, checker, guide: str, instruction: str, trigger: str, overwrite: bool) -> int:
+    """Caption (and check) each folder, print what happened, and return how many images failed."""
+    failed = 0
+    for images_dir, out_dir in jobs:
+        if not cap.list_images(images_dir):
+            print(f"{images_dir.name}: no images, skipped.")
+            continue
+        result = cap.caption_folder(
+            writer, images_dir, out_dir, guide=guide, instruction=instruction, trigger=trigger,
+            overwrite=overwrite,
+        )
+        failed += len(result.failed)
+        print(f"{images_dir.name}: {result.captioned} captioned, {result.skipped} already done -> {out_dir}")
+        if checker and result.written:
+            check = cap.check_folder(
+                checker, out_dir, guide=guide, instruction=instruction, trigger=trigger, only=set(result.written),
+            )
+            failed += len(check.failed)
+            print(f"  {checker.label} checked {check.checked} caption(s) and fixed {len(check.changed)}")
+            for caption_file in check.changed:
+                print(f"    fixed {caption_file}")
+            result.flagged = cap.flag_captions(out_dir, cap.leave_out_terms(guide))
+        for caption_file, words in result.flagged.items():
+            print(f"  {caption_file} uses words the guide says to leave out: {', '.join(words)}")
+    return failed
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    system_prompt = build_system_prompt(load_guide(args.guide), args.instruction)
-    trigger = args.trigger.strip().rstrip(",").strip()
-    prefix = f"{trigger}, " if trigger else ""
-    datasets = find_datasets(args.input, args.dataset)
+    online.load_saved_key()
+    try:
+        preset = None
+        if args.preset:
+            _, presets = cap.load_presets()
+            if args.preset not in presets:
+                saved = ", ".join(presets) or "none yet"
+                raise cap.CaptionError(f"No saved settings called '{args.preset}'. Saved settings: {saved}.")
+            preset = presets[args.preset]
+        settings = preset or cap.Settings()
+        writer_kind = args.writer or settings.writer
+        checker_kind = args.checker or settings.checker
+        guide_name = args.guide or settings.guide
+        guide = cap.load_guide(guide_name)
+        instruction = "\n".join(part for part in (settings.instructions(), (args.instruction or "").strip()) if part)
+        trigger = settings.trigger if args.trigger is None else args.trigger
+        jobs = plan_jobs(args, preset)
+        for kind in (writer_kind, checker_kind):
+            if kind in agents.AGENTS:
+                raise cap.CaptionError(f"{agents.AGENTS[kind].name} works from the app, where you can watch it: "
+                                       "run start.command or python3 app.py.")
+        writer = cap.open_model(writer_kind, pick_model(writer_kind, args.model, settings.writer, settings.model))
+        checker = None
+        if checker_kind != "none":
+            check_model = pick_model(checker_kind, args.check_model, settings.checker, settings.check_model)
+            checker = cap.open_model(checker_kind, check_model, job="check")
+    except cap.CaptionError as error:
+        sys.exit(str(error))
 
-    client = ollama.Client()  # uses OLLAMA_HOST when it is set
-    # Thinking makes every caption much slower, so it is turned off on models that have it.
-    think = False if check_model(client, args.model) else None
-
-    print(f"Captioning {len(datasets)} dataset(s) with {args.model}, guide: {args.guide}")
-    failed = 0
-    for folder in datasets:
-        images = list_images(folder)
-        if not images:
-            print(f"{folder.name}: no images, skipped.")
-            continue
-        out_dir = args.output / folder.name
-        out_dir.mkdir(parents=True, exist_ok=True)
-        for image in tqdm(images, desc=folder.name, unit="img"):
-            copy = out_dir / image.name
-            if not copy.exists():
-                shutil.copy2(image, copy)
-            caption_file = out_dir / f"{image.stem}.txt"
-            if caption_file.exists() and not args.overwrite:
-                continue
-            try:
-                caption = caption_image(client, args.model, system_prompt, image, think)
-            except Exception as error:  # keep going; the next run retries this image
-                failed += 1
-                tqdm.write(f"[error] {image.name}: {error}")
-                continue
-            caption_file.write_text(prefix + caption, encoding="utf-8")
-
-    print(f"\nDone. Captioned datasets are in '{args.output}'.")
+    checked_by = f", checked by {checker.label}" if checker else ""
+    print(f"Captioning {len(jobs)} folder(s) with {writer.label}{checked_by}, guide: {guide_name}")
+    try:
+        failed = caption_jobs(jobs, writer, checker, guide, instruction, trigger, args.overwrite)
+    finally:
+        cap.release(writer)  # free the memory (usually the GPU's) a model on this computer holds
     if failed:
         print(f"{failed} image(s) failed. Run the same command again to retry them.")
     return 1 if failed else 0
