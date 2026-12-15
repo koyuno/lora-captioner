@@ -1,8 +1,10 @@
 """Online models that write or check captions, through the official Claude API.
 
-They use the user's own Claude API credentials: a Claude Console sign-in (`ant auth login`)
-or an API key in ANTHROPIC_API_KEY. Claude plans (Pro, Max) can't be used by third-party
-tools, so this never goes through a claude.ai login.
+They use the user's own Claude API credentials: a Claude Console sign-in (`ant auth login`),
+an API key in ANTHROPIC_API_KEY, or a key the user gives the app. A key the app holds stays in
+this module: it's never put in the environment, so agents the app opens (such as Claude Code,
+which would offer to bill the key instead of the user's plan) never see it. Claude plans are
+never used here; Anthropic doesn't let other apps route requests through them.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
 # Tokens per image measured in testing (image, guide, caption, answer and some thinking).
 TOKENS_PER_IMAGE = {"write": (3000, 1200), "check": (3300, 2100)}
 
-MAX_SIDE = 1568          # Claude scales larger images down anyway
+MAX_SIDE = 1568          # smaller images cost fewer tokens
 MAX_BYTES = 3_750_000    # stays under the 5 MB image limit once base64-encoded
 KEY_FILE = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "lora-captioner" / "anthropic-api-key"
 SIGN_IN_HELP = (
@@ -67,16 +69,31 @@ def prepare_image(path: Path) -> tuple[str, bytes]:
         return "image/jpeg", out.getvalue()
 
 
+_key: str | None = None  # a key the user gave the app, or saved with it
+
+
+def use_key(key: str | None) -> None:
+    global _key
+    _key = key.strip() if key else None
+
+
+def api_key() -> str | None:
+    """The key Claude API calls use: the one given to the app, else ANTHROPIC_API_KEY."""
+    return _key or os.environ.get("ANTHROPIC_API_KEY")
+
+
 def load_saved_key() -> None:
     """Use an API key saved by the app, unless the environment already has one."""
     if not os.environ.get("ANTHROPIC_API_KEY") and KEY_FILE.is_file():
-        os.environ["ANTHROPIC_API_KEY"] = KEY_FILE.read_text(encoding="utf-8").strip()
+        use_key(KEY_FILE.read_text(encoding="utf-8"))
 
 
 def save_key(key: str) -> Path:
+    """Save the key where only this user can read it (the file is created that way)."""
     KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    KEY_FILE.write_text(key.strip(), encoding="utf-8")
-    KEY_FILE.chmod(0o600)
+    with os.fdopen(os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
+        file.write(key.strip())
+    KEY_FILE.chmod(0o600)  # in case it was there before
     return KEY_FILE
 
 
@@ -88,7 +105,7 @@ class ClaudeModel:
     def __init__(self, model: str = DEFAULT_CLAUDE, effort: str = "low", client: anthropic.Anthropic | None = None):
         self.model = model
         self.effort = effort  # low for writing; checking uses medium
-        self.client = client or anthropic.Anthropic()
+        self.client = client or anthropic.Anthropic(api_key=_key)  # no key here: the SDK finds the user's own
         self.label = model_name(model)
 
     def check_access(self) -> None:

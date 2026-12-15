@@ -25,3 +25,4 @@ presets.toml
 my-guides/
 *_captioned/
 .pytest_cache/
+*_ai-toolkit.yaml

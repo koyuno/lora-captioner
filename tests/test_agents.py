@@ -8,6 +8,7 @@ import pytest
 
 import agents
 import captioner as cap
+import online
 
 
 @pytest.fixture
@@ -30,8 +31,8 @@ def opened(monkeypatch):
 
 def test_claude_code_opens_with_edits_allowed_and_no_shell(opened, tmp_path):
     assert agents.open_session("claude-code", "THE JOB", tmp_path, "haiku") == 0
-    assert opened["command"] == ["/bin/claude", "--disallowedTools", "Bash", "--permission-mode", "acceptEdits",
-                                 "--model", "haiku", agents.REQUEST]
+    assert opened["command"] == ["/bin/claude", "--disallowedTools", "Bash", "PowerShell", "--permission-mode",
+                                 "acceptEdits", "--model", "haiku", agents.REQUEST]
     assert opened["cwd"] == tmp_path and opened["job"] == "THE JOB"
 
 
@@ -40,6 +41,12 @@ def test_antigravity_allows_edits_and_no_commands(opened, tmp_path):
     assert opened["command"][:4] == ["/bin/agy", "--mode", "accept-edits", "--settings"]
     assert json.loads(opened["command"][4]) == {"permissions": {"deny": ["command(*)"]}}
     assert opened["command"][5:] == ["--model", "gemini-4-hydrogen-medium", "--prompt-interactive", agents.REQUEST]
+
+
+def test_agents_never_get_the_apps_api_key(opened, tmp_path):
+    online.use_key("sk-ant-the-apps-key")
+    agents.open_session("claude-code", "THE JOB", tmp_path, "opus")
+    assert "ANTHROPIC_API_KEY" not in os.environ  # so Claude Code uses the plan, as the app says
 
 
 def test_the_job_file_is_removed_and_ctrl_c_belongs_to_the_agent_meanwhile(opened, tmp_path):

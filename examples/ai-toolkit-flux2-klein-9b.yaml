@@ -1,10 +1,16 @@
 # Example AI-Toolkit config: a FLUX.2 [klein] 9B style LoRA trained on a dataset
 # captioned with lora-captioner.
 #
-# - Set folder_path to your captioned dataset (output/<your_dataset> in this repo)
-#   and training_folder to where AI-Toolkit should save the LoRA.
+# - Set folder_path to your captioned dataset (the <folder>_captioned folder lora-captioner
+#   made) and training_folder to where AI-Toolkit should save the LoRA.
 # - trigger_word replaces the [trigger] placeholder at the start of every caption.
-# - FLUX.2 [klein] 9B weights are released under the FLUX Non-Commercial License.
+# - FLUX.2 [klein] Base 9B is under the FLUX Non-Commercial License, and so is any LoRA
+#   trained on it: https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B
+#   For paid or client work, train the Apache 2.0 Base 4B instead:
+#   name_or_path "black-forest-labs/FLUX.2-klein-base-4B" and arch "flux2_klein_4b".
+# - The training settings follow Black Forest Labs' FLUX.2 [klein] style-training example
+#   (https://docs.bfl.ai/flux_2/flux2_klein_training_example); the rest are AI-Toolkit's
+#   defaults (https://github.com/ostris/ai-toolkit, MIT License).
 
 job: "extension"
 config:
@@ -33,7 +39,7 @@ config:
         save_format: "diffusers"
         push_to_hub: false
       datasets:
-        - folder_path: "/path/to/lora-captioner/output/my_dataset"
+        - folder_path: "/path/to/my_dataset_captioned"
           mask_path: null
           mask_min_value: 0.1
           default_caption: ""

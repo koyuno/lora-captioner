@@ -153,11 +153,13 @@ def test_cost_estimates():
 
 def test_saved_key(monkeypatch):
     online.load_saved_key()
-    assert "ANTHROPIC_API_KEY" not in os.environ  # nothing saved yet
+    assert online.api_key() is None  # nothing saved yet
     path = online.save_key(" sk-ant-test \n")
     assert path.read_text() == "sk-ant-test" and oct(path.stat().st_mode & 0o777) == "0o600"
     online.load_saved_key()
-    assert os.environ["ANTHROPIC_API_KEY"] == "sk-ant-test"
+    assert online.api_key() == "sk-ant-test"
+    assert "ANTHROPIC_API_KEY" not in os.environ  # kept in the app, so agents it opens don't get it
+    online.use_key(None)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "from-the-environment")
     online.load_saved_key()
-    assert os.environ["ANTHROPIC_API_KEY"] == "from-the-environment"  # the environment wins
+    assert online.api_key() == "from-the-environment"  # the environment wins

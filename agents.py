@@ -2,13 +2,14 @@
 
 The app writes the job to a file in the captions folder, then opens the agent in this terminal,
 in that folder, and asks it to do the job. The user watches it work and types /exit to come back.
-It's the user's own session of the agent's own app, signed in their own way. The app never runs
-an agent in the background: Anthropic doesn't allow third-party tools to use a Claude plan like
-that, and people should see what runs on their plan. (To caption without watching, use the
-Claude API: see online.py.)
+It's the user's own session of the agent's own, unmodified app, signed in their own way; the app
+never sees the sign-in. The app never runs an agent in the background with someone's plan
+(Anthropic doesn't let other apps route requests through a Claude plan), and people should see
+what runs on their plan. (To caption without watching, use the Claude API: see online.py.)
 
 Every agent may edit files in the folder without asking, and none can run terminal commands, so
-all it can do is look at the images and write their captions.
+all it can do is look at the images and write their captions. For Claude Code that means no Bash
+and no PowerShell (which Windows turns on by itself); a Bash rule also covers its Monitor tool.
 """
 
 from __future__ import annotations
@@ -122,7 +123,7 @@ def command(kind: str, model: str) -> list[str]:
     agent = AGENTS[kind]
     line = [shutil.which(agent.program) or agent.program]
     if kind == "claude-code":
-        line += ["--disallowedTools", "Bash", "--permission-mode", "acceptEdits"]
+        line += ["--disallowedTools", "Bash", "PowerShell", "--permission-mode", "acceptEdits"]
     else:
         line += ["--mode", "accept-edits", "--settings", ANTIGRAVITY_NO_COMMANDS]
     if model:

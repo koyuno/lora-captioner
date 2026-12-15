@@ -194,7 +194,8 @@ def test_pasting_a_key_when_not_signed_in(images, claude):
                "key", "sk-ant-good",    # accepted
                True,                    # remember it
                DEFAULT, DEFAULT, "start", DEFAULT, "done")
-    assert "ant auth login" in ui.said and os.environ["ANTHROPIC_API_KEY"] == "sk-ant-good"
+    assert "ant auth login" in ui.said and online.api_key() == "sk-ant-good"
+    assert "ANTHROPIC_API_KEY" not in os.environ  # Claude Code, opened later, mustn't bill this key
     assert online.KEY_FILE.read_text() == "sk-ant-good"
     assert claude.calls_by(online.DEFAULT_CLAUDE)  # Opus 5.5 is the default Claude model
 

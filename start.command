@@ -1,5 +1,5 @@
 #!/bin/sh
-# Opens lora-captioner. On macOS double-click start.command; on Linux run ./start.sh.
+# Opens lora-captioner. On macOS double-click start.command; on Linux run ./start.sh (not tested yet).
 # The first time, it sets up a Python environment in .venv (about a minute).
 cd "$(dirname "$0")" || exit 1
 

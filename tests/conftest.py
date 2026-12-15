@@ -1,6 +1,5 @@
 """Test helpers: fake Ollama and Claude, and scripted answers for the app's questions."""
 
-import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,7 +84,7 @@ class FakeClaude:
         FakeClaude.made.append(self)
 
     def check_access(self):
-        if FakeClaude.valid_key and os.environ.get("ANTHROPIC_API_KEY") != FakeClaude.valid_key:
+        if FakeClaude.valid_key and online.api_key() != FakeClaude.valid_key:
             raise cap.CaptionError(f"Not signed in to the Claude API. {online.SIGN_IN_HELP}")
 
     def ask(self, system, text, image):
@@ -200,6 +199,7 @@ def private_files(tmp_path, monkeypatch):
     monkeypatch.setattr(cap, "PRESETS_FILE", tmp_path / "presets.toml")
     monkeypatch.setattr(cap, "MY_GUIDES_DIR", tmp_path / "my-guides")
     monkeypatch.setattr(online, "KEY_FILE", tmp_path / "keys" / "anthropic-api-key")
+    monkeypatch.setattr(online, "_key", None)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 

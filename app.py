@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """lora-captioner in the terminal: answer a few questions, get captions.
 
-Start it with start.bat (Windows), start.command (macOS) or ./start.sh (Linux), or run: python3 app.py
+Start it with start.bat (Windows), start.command (macOS) or ./start.sh (Linux, not tested yet), or run: python3 app.py
 """
 
 from __future__ import annotations
@@ -572,12 +572,12 @@ class App:
             key = (self.ui.password("API key (starts with sk-ant-):") or "").strip()
             if not key:
                 continue
-            os.environ["ANTHROPIC_API_KEY"] = key
+            online.use_key(key)
             try:
                 online.ClaudeModel(model).check_access()
             except cap.CaptionError as error:
                 self.ui.say(f"  {error}")
-                os.environ.pop("ANTHROPIC_API_KEY", None)
+                online.use_key(None)
                 continue
             if self.ui.confirm("Remember this key on this computer, so you don't have to paste it again?"):
                 self.ui.say(f"  Saved in {short(online.save_key(key))}, readable only by you.")

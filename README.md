@@ -21,8 +21,8 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/), and somethin
 1. Get this repo: `git clone https://github.com/koyuno/lora-captioner.git`, or **Code → Download ZIP** on GitHub.
 2. Open it:
    - **Windows:** double-click `start.bat`
-   - **macOS:** double-click `start.command` (if macOS blocks it, right-click it and choose **Open**)
-   - **Linux:** run `./start.sh`
+   - **macOS:** double-click `start.command` (if macOS blocks it, open **System Settings → Privacy & Security** and click **Open Anyway**)
+   - **Linux:** run `./start.sh` (not tested yet)
 3. Answer the questions. The first time, it sets itself up (about a minute) and offers to download a captioning model.
 
 ```text
@@ -111,7 +111,7 @@ python3 describe_images.py --input ~/Desktop/odysseus --checker claude --check-m
 |---|---|---|
 | `--preset NAME` | none | Use settings saved by the app; the other options override them |
 | `--input DIR` | `input/` | A folder of images, or a folder of dataset folders |
-| `--output DIR` | next to the images | Where the captioned copy goes |
+| `--output DIR` | `<folder>_captioned` | Where the captioned copy goes. Dataset folders inside `--input` go to `output/` |
 | `--dataset NAME` | all | Caption only this folder inside `--input` |
 | `--writer local\|claude` | `local` | Who writes the captions: Ollama on this computer, or the Claude API. (Your AI agent works from the app.) |
 | `--model NAME` | `qwen2.5vl:7b`, or `claude-opus-5-5` for Claude | The writer's model |
@@ -148,7 +148,7 @@ trigger = "[trigger]"
 
 ## Models
 
-Any Ollama model that can read images works; browse them on [ollama.com](https://ollama.com/search?c=vision). `qwen2.5vl:7b` is the default download (6 GB). The app lists the models you have, biggest first.
+Any Ollama model that can read images works; browse them on [ollama.com](https://ollama.com/search?c=vision). `qwen2.5vl:7b` is the default download (6 GB). The app lists the models you have, biggest first. Each model has its own license, so check its page before commercial use: `qwen2.5vl:7b` is Apache 2.0, while the 3B size, for example, is for non-commercial use only.
 
 Bigger models write noticeably better captions. In our test, `qwen3.8:27b` flagged all seven captions `qwen2.5vl:7b` wrote, catching wrong shot sizes, miscounted objects and a beard described as "no facial hair". If you can run a bigger model, let it write. On models that can think before answering, thinking is turned off: in testing it made each caption about four times slower.
 
@@ -175,7 +175,7 @@ Choose your agent, and when it's time, the app opens it right there in your term
 - It uses your plan's usage. For big folders, it splits the images across subagents where it can.
 - With Antigravity, Gemini 4 Hydrogen is the default: it uses the least of your plan and works on every plan, while Neon and Carbon need a paid Google AI plan. In our test, Hydrogen wrote three captions in about 40 seconds, as accurate as Neon's, which took over two minutes.
 - One agent can check another's captions. In our test, Antigravity checked three captions Claude Haiku had written in Claude Code and fixed two real mistakes: pointed ears called a horn, and a second horse head left out.
-- It's your own session of the agent. The app never runs an agent in the background with your plan; Anthropic doesn't allow third-party tools to do that.
+- It's your own session of the agent, signed in your own way: the app never sees your sign-in, and never runs an agent in the background with your plan. (Anthropic doesn't let other apps route requests through a Claude plan; see its [rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).)
 
 ### With the Claude API (pay per image)
 
@@ -194,13 +194,15 @@ It needs a Claude API sign-in, which is separate from a Claude plan:
 - **Sign in:** `ant auth login` (on macOS, install it with `brew install anthropics/tap/ant`), or
 - **API key:** create one at [platform.claude.com](https://platform.claude.com/keys/api-keys) and set `ANTHROPIC_API_KEY`. The app can also take a pasted key and remember it for you, readable only by you.
 
+A key you give the app is saved in `~/.config/lora-captioner/anthropic-api-key` (on Windows, in `%APPDATA%\lora-captioner`); delete that file to forget it. The app keeps the key to itself, so Claude Code, when the app opens it, still uses your plan. If you sign in with `ant auth login` and also use Claude Code: when Claude Code's own login expires, it can use that sign-in and bill your Console account until you run `/login` in it.
+
 Max, Ultra and Team plans include monthly API credits.
 
-Whichever way you choose, images you caption or check online are sent to the service you use: Anthropic for Claude Code and the Claude API, Google for Antigravity.
+Whichever way you choose, images you caption or check online are sent to the service you use: Anthropic for Claude Code and the Claude API, Google for Antigravity. Anthropic doesn't train models on Claude API requests, and with a Claude plan it does only if your account's privacy setting allows it. Google may use what you send through Antigravity to improve its products, and people may review it, unless you change that in Antigravity's settings.
 
 ## Training with AI-Toolkit
 
-Point the dataset in your AI-Toolkit config at the captioned folder and set `trigger_word`; AI-Toolkit replaces `[trigger]` in every caption with it. When you train FLUX.2, the app can write the config for you (**Make an AI-Toolkit config** after captioning), with sample prompts taken from your own captions. [examples/ai-toolkit-flux2-klein-9b.yaml](examples/ai-toolkit-flux2-klein-9b.yaml) is the template.
+Point the dataset in your AI-Toolkit config at the captioned folder and set `trigger_word`; AI-Toolkit replaces `[trigger]` in every caption with it. When you train FLUX.2, the app can write the config for you (**Make an AI-Toolkit config** after captioning), with sample prompts taken from your own captions. [examples/ai-toolkit-flux2-klein-9b.yaml](examples/ai-toolkit-flux2-klein-9b.yaml) is the template. It trains FLUX.2 [klein] Base 9B, which is under the [FLUX Non-Commercial License](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B), and so is a LoRA trained on it. For paid or client work, switch to the Apache 2.0 [klein] Base 4B; the template's comments say how.
 
 With other trainers, choose your own trigger word (or pass `--trigger your_word`) so it's written into the captions directly.
 
@@ -209,6 +211,10 @@ With other trainers, choose your own trigger word (or pass `--trigger your_word`
 - Read the captions before you train. The app flags captions that use words the guide says to leave out, but it can't catch every misread picture.
 - Images are copied as they are, including any metadata inside them. ComfyUI, for example, saves its whole workflow and prompt in every PNG. Strip it before you share a dataset publicly.
 - Only images directly inside the folder are captioned (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`). Subfolders are ignored.
+
+## Trademarks
+
+lora-captioner is an independent project. It isn't made, endorsed or sponsored by Anthropic, Google, Black Forest Labs, or the makers of Ollama or AI-Toolkit. Claude and Claude Code are trademarks of Anthropic, PBC, and Gemini is a trademark of Google LLC; other product names belong to their owners.
 
 ## License
 
