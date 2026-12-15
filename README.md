@@ -1,12 +1,12 @@
 # lora-captioner
 
-Caption LoRA training images with a vision model on your own computer ([Ollama](https://ollama.com)), or online with the AI agent you already use (Claude Code, Gemini CLI or Antigravity CLI) or the Claude API. Another model can check the captions against the pictures if you like.
+Caption LoRA training images with a vision model on your own computer ([Ollama](https://ollama.com)), or online with the AI agent you already use (Claude Code or Antigravity CLI) or the Claude API. Another model can check the captions against the pictures if you like.
 
 Point it at a folder of images, answer a few questions, and get the same images back with a `.txt` caption beside each one. That's the dataset format [AI-Toolkit](https://github.com/ostris/ai-toolkit), kohya_ss, OneTrainer and most other LoRA trainers read.
 
 ![Six images in six different styles, each with the caption lora-captioner wrote for it](docs/showcase.jpg)
 
-*Captions written by `qwen3.8:27b` with the built-in FLUX.2 guide.*
+*Captions written by `qwen3.8:27b` with the built-in FLUX.2 guide. Whatever the style, they describe what's in the picture and leave the style out.*
 
 ## Why
 
@@ -16,7 +16,7 @@ In our test on seven images, the plain request gave 28 style and mood words. lor
 
 ## Get started
 
-You need [Python 3.11 or newer](https://www.python.org/downloads/), and something to write the captions: [Ollama](https://ollama.com/download) on your computer, [your AI agent](#with-your-ai-agent-claude-code-gemini-cli-or-antigravity-cli) (Claude Code, Gemini CLI or Antigravity CLI) with your plan, or the [Claude API](#with-the-claude-api-pay-per-image).
+You need [Python 3.11 or newer](https://www.python.org/downloads/), and something to write the captions: [Ollama](https://ollama.com/download) on your computer, [your AI agent](#with-your-ai-agent-claude-code-or-antigravity-cli) (Claude Code or Antigravity CLI) with your plan, or the [Claude API](#with-the-claude-api-pay-per-image).
 
 1. Get this repo: `git clone https://github.com/koyuno/lora-captioner.git`, or **Code → Download ZIP** on GitHub.
 2. Open it:
@@ -33,6 +33,7 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/), and somethin
 ? Do you have a captioning guideline for FLUX.2? No, use the built-in guide: FLUX.2 style captions
 ? Who should write the captions? A model on this computer (Ollama)
 ? Which model should write the captions? qwen3.8:27b
+? Should another model check the captions against the images? Yes
 ? Who should check the captions? Claude Code, with your Claude plan
 ? Which model should Claude Code use? Claude Haiku
 ? How should each caption start? [trigger] placeholder, AI-Toolkit fills it in (recommended)
@@ -46,7 +47,7 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/), and somethin
     Saved to     ~/Desktop/odysseus_captioned
 ```
 
-Your answers are saved, so next time it's one key press: **Caption again with "odysseus"**. Images that already have a caption are skipped, so you can stop any time and continue later.
+Changed your mind? Every question has **Back**. Your answers are saved, so next time it's one key press: **Caption again with "odysseus"**. Images that already have a caption are skipped, so you can stop any time and continue later.
 
 ## Or ask your AI agent
 
@@ -79,7 +80,7 @@ python3 describe_images.py --help  # the command line, for scripts and agents
 | `describe_images.py` | The command line |
 | `captioner.py` | The engine both use: guides, captioning, checking, saved settings |
 | `online.py` | Claude, through the Claude API |
-| `agents.py` | Opens your AI agent (Claude Code, Gemini CLI or Antigravity CLI) with the job |
+| `agents.py` | Opens your AI agent (Claude Code or Antigravity CLI) with the job |
 | `guides/` | The built-in caption guides |
 | `skills/lora-captioner/` | The agent skill |
 | `start.bat`, `start.command`, `start.sh` | Launchers: set up `.venv` the first time, then open the app |
@@ -143,7 +144,7 @@ check_model = "claude-haiku-5-5"
 trigger = "[trigger]"
 ```
 
-`writer` is `local`, `claude-code`, `gemini-cli`, `antigravity` or `claude` (the Claude API). `checker` is `none` or any of those but `local`.
+`writer` is `local`, `claude-code`, `antigravity` or `claude` (the Claude API). `checker` is `none` or any of those but `local`.
 
 ## Models
 
@@ -161,18 +162,18 @@ In our test, Claude Haiku checked the seven captions from `qwen2.5vl:7b` in 15 s
 
 There are two ways: the AI agent you already use, with your plan, or the Claude API, paid per image.
 
-### With your AI agent (Claude Code, Gemini CLI or Antigravity CLI)
+### With your AI agent (Claude Code or Antigravity CLI)
 
 Choose your agent, and when it's time, the app opens it right there in your terminal, in the captioned folder, and asks it to do the job the app wrote to `lora-captioner-job.md` there. You watch it work, then type `/exit` to come back to the app's results. The job file is removed afterwards.
 
 | Agent | Uses | The first time in a folder |
 |---|---|---|
 | [Claude Code](https://claude.com/claude-code) | Your Claude plan, with the model you pick: Opus, Sonnet or Haiku | It asks whether you trust the folder. Press the down arrow to pick **Yes, I trust this folder**, then Enter (the highlighted answer is No). |
-| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | Your Google account, with the model you chose in Gemini CLI | Nothing to answer: the app trusts the captions folder for that session only. |
-| [Antigravity CLI](https://antigravity.google) | Your Google account, with the model you chose in Antigravity | It asks whether you trust the folder. Press Enter (**Yes, I trust this folder** is highlighted). |
+| [Antigravity CLI](https://antigravity.google) | Your Google account, with the model you pick: Gemini 4 Neon, Carbon or Hydrogen | It asks whether you trust the folder. Press Enter (**Yes, I trust this folder** is highlighted). |
 
 - The agent writes the caption files without asking each time, and its terminal commands are turned off: it can only read and edit files.
 - It uses your plan's usage. For big folders, it splits the images across subagents where it can.
+- With Antigravity, Gemini 4 Hydrogen is the default: it uses the least of your plan and works on every plan, while Neon and Carbon need a paid Google AI plan. In our test, Hydrogen wrote three captions in about 40 seconds, as accurate as Neon's, which took over two minutes.
 - One agent can check another's captions. In our test, Antigravity checked three captions Claude Haiku had written in Claude Code and fixed two real mistakes: pointed ears called a horn, and a second horse head left out.
 - It's your own session of the agent. The app never runs an agent in the background with your plan; Anthropic doesn't allow third-party tools to do that.
 
@@ -195,7 +196,7 @@ It needs a Claude API sign-in, which is separate from a Claude plan:
 
 Max, Ultra and Team plans include monthly API credits.
 
-Whichever way you choose, images you caption or check online are sent to the service you use: Anthropic for Claude Code and the Claude API, Google for Gemini CLI and Antigravity.
+Whichever way you choose, images you caption or check online are sent to the service you use: Anthropic for Claude Code and the Claude API, Google for Antigravity.
 
 ## Training with AI-Toolkit
 
