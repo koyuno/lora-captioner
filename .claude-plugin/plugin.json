@@ -1,0 +1,13 @@
+{
+  "name": "lora-captioner",
+  "version": "0.1.0",
+  "description": "Caption LoRA training images with a local vision model or with Claude itself, then check the captions against the pictures.",
+  "author": {
+    "name": "koyuno",
+    "url": "https://github.com/koyuno"
+  },
+  "homepage": "https://github.com/koyuno/lora-captioner",
+  "repository": "https://github.com/koyuno/lora-captioner",
+  "license": "MIT",
+  "keywords": ["lora", "captioning", "dataset", "ollama", "flux", "ai-toolkit"]
+}

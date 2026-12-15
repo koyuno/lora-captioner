@@ -10,13 +10,22 @@ Put a folder of images in `input/`, run one command, and get the same images in 
 
 ## Features
 
-- **Runs locally.** Your images never leave your machine, and there's nothing to pay for.
+- **Runs locally.** From the command line, your images never leave your machine, and there's nothing to pay for.
 - **Caption guides.** Built-in guides for FLUX.2-style dense captions, short natural language and booru tags, or write your own in plain Markdown.
 - **Extra instructions** from the command line, such as `--instruction "Don't describe the character's face"`.
 - **Trigger word placeholder.** Captions start with `[trigger]`, which AI-Toolkit swaps for your trigger word when it trains.
 - **Resumable.** Images that already have a caption are skipped, so you can stop and start again any time.
 
-## Quick start
+## Easiest: ask your AI agent
+
+Install the skill once, then ask in plain words, for example: *"Caption the images in ~/Desktop/odysseus for a style LoRA."* The agent sets up the tool, captions the images with your local model (or by itself, for small sets), checks the captions against the pictures and fixes mistakes. To check them, it looks at some of your images, so those go to your agent's AI provider.
+
+| Agent | Install |
+|---|---|
+| Claude Code | `/plugin install lora-captioner --marketplace koyuno/lora-captioner` |
+| Codex, Cursor, Gemini CLI, GitHub Copilot and [many more](https://github.com/vercel-labs/skills) | `npx skills add koyuno/lora-captioner -g` |
+
+## Quick start (command line)
 
 You need Python 3.10 or newer and [Ollama](https://ollama.com/download).
 
