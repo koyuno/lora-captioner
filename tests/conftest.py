@@ -1,14 +1,17 @@
-"""Test helpers: a fake Ollama client and scripted answers for the app's questions."""
+"""Test helpers: fake Ollama and Claude, and scripted answers for the app's questions."""
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
 import ollama
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import captioner as cap  # noqa: E402
+import online  # noqa: E402
 
 GOOD = "Wide Shot Frontal of a stone tower on a green hill under a cloudy sky."
 CONVERT_MARK = "You turn captioning guidelines"
@@ -66,6 +69,55 @@ class FakeClient:
         return [c for c in self.calls if not c.messages[0]["content"].startswith(CONVERT_MARK)]
 
 
+class FakeClaude:
+    """Stands in for online.ClaudeModel. `valid_key`, when set, is the only key it accepts."""
+
+    workers = 4
+    valid_key = None
+    reply = GOOD  # or a function (model, text, image name) -> answer
+    converted = None
+    made: list = []
+
+    def __init__(self, model=online.DEFAULT_CLAUDE, effort="low", client=None):
+        self.model, self.effort = model, effort
+        self.label = online.model_name(model)
+        self.calls = []
+        FakeClaude.made.append(self)
+
+    def check_access(self):
+        if FakeClaude.valid_key and os.environ.get("ANTHROPIC_API_KEY") != FakeClaude.valid_key:
+            raise cap.CaptionError(f"Not signed in to the Claude API. {online.SIGN_IN_HELP}")
+
+    def ask(self, system, text, image):
+        self.calls.append((system, text, image))
+        reply = FakeClaude.reply
+        answer = reply(self.model, text, image.name) if callable(reply) else reply
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def text(self, system, text):
+        return FakeClaude.converted
+
+    @classmethod
+    def calls_by(cls, model, effort=None):
+        return [call for made in cls.made if made.model == model and effort in (None, made.effort) for call in made.calls]
+
+
+@pytest.fixture
+def claude(monkeypatch):
+    """Use FakeClaude wherever the code would talk to the Claude API."""
+    monkeypatch.setattr(online, "ClaudeModel", FakeClaude)
+    FakeClaude.valid_key, FakeClaude.reply, FakeClaude.converted, FakeClaude.made = None, GOOD, None, []
+    return FakeClaude
+
+
+def api_error(cls, status, message="error"):
+    """A real anthropic API error, as the SDK raises it."""
+    request = httpx2.Request("GET", "https://api.anthropic.com/v1/messages")
+    return cls(message, response=httpx2.Response(status, request=request), body=None)
+
+
 DEFAULT = object()  # "press Enter": take the question's default
 
 
@@ -75,7 +127,7 @@ class ScriptedUI:
     def __init__(self, *answers):
         self.answers = list(answers)
         self.transcript = []
-        self.offered = {}  # question -> titles of its choices
+        self.offered = {}  # question -> titles of the choices, every time it was asked
 
     def _take(self, kind, message):
         if not self.answers:
@@ -87,7 +139,7 @@ class ScriptedUI:
 
     def select(self, message, choices, default=None):
         offered = [c.value for c in choices if not c.disabled]
-        self.offered[message] = [c.title for c in choices]
+        self.offered.setdefault(message, []).extend(c.title for c in choices)
         if default is not None:
             assert default in [c.value for c in choices], f"default {default!r} isn't a choice for {message!r}"
         answer = self._take("select", message)
@@ -114,6 +166,9 @@ class ScriptedUI:
         answer = self._take("confirm", message)
         return default if answer is DEFAULT else answer
 
+    def password(self, message):
+        return self._take("password", message)
+
     def say(self, text=""):
         self.transcript.append(("say", text, None))
 
@@ -127,9 +182,11 @@ class ScriptedUI:
 
 @pytest.fixture(autouse=True)
 def private_files(tmp_path, monkeypatch):
-    """Keep saved settings and guides out of the real repo."""
+    """Keep saved settings, guides and API keys out of the real repo and the real environment."""
     monkeypatch.setattr(cap, "PRESETS_FILE", tmp_path / "presets.toml")
     monkeypatch.setattr(cap, "MY_GUIDES_DIR", tmp_path / "my-guides")
+    monkeypatch.setattr(online, "KEY_FILE", tmp_path / "keys" / "anthropic-api-key")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 
 @pytest.fixture

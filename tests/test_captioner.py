@@ -87,26 +87,84 @@ def test_context_window_only_grows_for_long_guides():
 
 
 def test_caption_folder(images):
-    client = FakeClient(caption=lambda n, messages: "A painterly tower." if n == 1 else GOOD)
+    client = FakeClient(caption=lambda n, messages: "A painterly\ntower." if n == 1 else GOOD)
+    writer = cap.OllamaModel(client, "qwen2.5vl:7b")
     out = cap.output_dir_for(images)
-    result = cap.caption_folder(client, images, out, model="qwen2.5vl:7b", guide=cap.load_guide("flux2"),
+    result = cap.caption_folder(writer, images, out, guide=cap.load_guide("flux2"),
                                 instruction="Mention the sky.", progress=False)
     assert (result.captioned, result.skipped, result.failed) == (3, 0, [])
+    assert sorted(result.written) == ["a.png", "b.jpg", "c.webp"]
     assert sorted(p.name for p in out.iterdir()) == ["a.png", "a.txt", "b.jpg", "b.txt", "c.txt", "c.webp"]
-    assert (out / "b.txt").read_text() == f"[trigger], {GOOD}"
+    assert (out / "a.txt").read_text() == "[trigger], A painterly tower."  # line breaks become spaces
     assert result.flagged == {"a.txt": ["painterly"]}
     system = client.calls[0].messages[0]["content"]
     assert "<guide>" in system and "<extra_instructions>\nMention the sky.\n</extra_instructions>" in system
-    again = cap.caption_folder(client, images, out, model="m", guide="g", progress=False)
+    again = cap.caption_folder(writer, images, out, guide="g", progress=False)
     assert (again.captioned, again.skipped) == (0, 3)
-    only = cap.caption_folder(client, images, out, model="m", guide="g", overwrite=True, only={"b.jpg"}, progress=False)
-    assert only.captioned == 1
+    only = cap.caption_folder(writer, images, out, guide="g", overwrite=True, only={"b.jpg"}, progress=False)
+    assert only.written == ["b.jpg"]
 
 
 def test_caption_folder_keeps_going_after_a_failure(images):
-    client = FakeClient(caption=lambda n, m: RuntimeError("boom") if n == 1 else GOOD)
-    result = cap.caption_folder(client, images, images.parent / "out", model="m", guide="g", progress=False)
+    writer = cap.OllamaModel(FakeClient(caption=lambda n, m: RuntimeError("boom") if n == 1 else GOOD), "m")
+    result = cap.caption_folder(writer, images, images.parent / "out", guide="g", progress=False)
     assert result.failed == [("a.png", "boom")] and result.captioned == 2
+
+
+class ScriptedModel:
+    """A writer or checker whose answers come from a function of (image name, request text)."""
+
+    def __init__(self, answer, workers=1):
+        self.answer, self.workers, self.label, self.seen = answer, workers, "Scripted", []
+
+    def ask(self, system, text, image):
+        self.seen.append((system, text, image.name))
+        result = self.answer(image.name, text)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def test_check_folder_keeps_good_captions_and_fixes_wrong_ones(images):
+    out = cap.output_dir_for(images)
+    cap.caption_folder(ScriptedModel(lambda name, text: GOOD), images, out, guide="g", progress=False)
+    replies = {"a.png": "OK.", "b.jpg": f'"Corrected caption: {GOOD} A crow sits on top."', "c.webp": "No."}
+    checker = ScriptedModel(lambda name, text: replies[name], workers=3)
+    result = cap.check_folder(checker, out, guide=cap.load_guide("flux2"), instruction="Mention birds.", progress=False)
+    assert result.checked == 3
+    assert result.changed == {"b.txt": (GOOD, f"{GOOD} A crow sits on top.")}
+    assert (out / "b.txt").read_text() == f"[trigger], {GOOD} A crow sits on top."
+    assert (out / "a.txt").read_text() == f"[trigger], {GOOD}"
+    assert result.failed == [("c.webp", "the checker's answer didn't look like a caption, so it was ignored")]
+    system, text, _ = checker.seen[0]
+    assert system.startswith(cap.CHECK_PROMPT) and "Mention birds." in system
+    assert f"<caption>\n{GOOD}\n</caption>" in text  # the trigger isn't shown to the checker
+    only = cap.check_folder(checker, out, guide="g", only={"a.png"}, progress=False)
+    assert only.checked == 1
+
+
+def test_check_folder_reports_failures(images):
+    out = cap.output_dir_for(images)
+    cap.caption_folder(ScriptedModel(lambda name, text: GOOD), images, out, guide="g", progress=False)
+    checker = ScriptedModel(lambda name, text: RuntimeError("busy") if name == "a.png" else "OK", workers=2)
+    result = cap.check_folder(checker, out, guide="g", progress=False)
+    assert result.failed == [("a.png", "busy")] and result.checked == 2 and not result.changed
+
+
+def test_run_each_in_parallel_returns_every_answer_and_error():
+    def work(n):
+        if n == 3:
+            raise ValueError("three")
+        return n * 10
+    results = dict(cap.run_each(list(range(6)), work, workers=4, progress=False))
+    assert {k: v for k, v in results.items() if k != 3} == {0: 0, 1: 10, 2: 20, 4: 40, 5: 50}
+    assert isinstance(results[3], ValueError)
+    assert dict(cap.run_each([1, 2], lambda n: n, workers=1, progress=False)) == {1: 1, 2: 2}
+
+
+def test_clean_reply():
+    assert cap.clean_reply('```\n"Caption: A dog\nrunning."\n```') == "A dog running."
+    assert cap.clean_reply("  Corrected caption: 'A cat.'  ") == "A cat."
 
 
 def test_check_model_explains_what_to_do():
@@ -129,11 +187,12 @@ def test_convert_guideline():
     guide = "# Lumen\n\nShort captions.\n\n## Write\n\n- Subject first.\n\n## Leave out\n\n- Style: anime\n\n## Examples\n\nA dog."
     client = FakeClient(converted=f"```markdown\n{guide}\n```")
     html_page = "<html><body><p>Captions: subject first.</p><script>x()</script></body></html>"
-    assert cap.convert_guideline(client, "m", html_page) == guide + "\n"
+    assert cap.convert_guideline(cap.OllamaModel(client, "m"), html_page) == guide + "\n"
     sent = client.calls[0].messages[1]["content"]
     assert "subject first" in sent and "<script>" not in sent and "x()" not in sent
+    assert "images" not in client.calls[0].messages[1]  # a text-only request
     with pytest.raises(cap.CaptionError):
-        cap.convert_guideline(FakeClient(converted="Sure! Here are some tips."), "m", "text")
+        cap.convert_guideline(cap.OllamaModel(FakeClient(converted="Sure! Here are some tips."), "m"), "text")
 
 
 def test_save_my_guide():

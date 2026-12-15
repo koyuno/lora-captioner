@@ -87,6 +87,35 @@ def test_clear_messages_when_something_is_wrong(client, images, tmp_path, capsys
     assert not client.captions
 
 
+def test_claude_writes_and_checks(client, claude, images, capsys):
+    claude.reply = lambda model, text, image: (
+        ("A tower, with a crow on top." if image == "a.png" else "OK") if "Caption to check" in text else GOOD)
+    code, out = run(capsys, "--input", str(images), "--writer", "claude", "--model", "claude-haiku-5-5",
+                    "--checker", "claude", "--check-model", "claude-haiku-5-5")
+    assert code == 0 and "with Claude Haiku 5.5, checked by Claude Haiku 5.5" in out
+    assert "Claude Haiku 5.5 checked 3 caption(s) and fixed 1" in out and "fixed a.txt" in out
+    captioned = images.parent / "odysseus_captioned"
+    assert (captioned / "a.txt").read_text() == "[trigger], A tower, with a crow on top."
+    assert (captioned / "b.txt").read_text() == f"[trigger], {GOOD}"
+    assert not client.captions  # Ollama wasn't used
+
+
+def test_claude_defaults_to_opus_and_explains_how_to_sign_in(client, claude, images, capsys):
+    run(capsys, "--input", str(images), "--writer", "claude")
+    assert {made.model for made in claude.made} == {"claude-opus-5-5"}
+    claude.valid_key = "sk-ant-good"
+    code, out = run(capsys, "--input", str(images), "--writer", "claude", "--overwrite")
+    assert code == 1 and "ant auth login" in out and "platform.claude.com" in out
+
+
+def test_saved_claude_settings_switch_back_to_a_local_model(client, claude, images, capsys):
+    cap.save_presets("c", {"c": cap.Settings(folder=str(images), writer="claude", model="claude-haiku-5-5")})
+    run(capsys, "--preset", "c")
+    assert claude.calls_by("claude-haiku-5-5")
+    run(capsys, "--preset", "c", "--writer", "local", "--overwrite")
+    assert client.captions[0].model == cap.DEFAULT_MODEL  # not the saved Claude model
+
+
 def test_failures_and_flags_are_reported(monkeypatch, images, capsys):
     fake = FakeClient(caption=lambda n, m: RuntimeError("boom") if n == 1 else "A painterly tower.")
     monkeypatch.setattr(cap, "connect", lambda: fake)

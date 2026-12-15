@@ -1,12 +1,17 @@
 """The terminal app, driven by scripted answers. DEFAULT means pressing Enter."""
 
+import os
+
 import pytest
 import yaml
 
 import app as app_module
 import captioner as cap
+import online
 from app import BACK, App, clean_path
 from conftest import DEFAULT, GOOD, FakeClient, ScriptedUI
+
+HAIKU = "claude-haiku-5-5"
 
 
 def start(client, *answers):
@@ -16,9 +21,10 @@ def start(client, *answers):
     return ui
 
 
-def first_run(images, *, base=DEFAULT, learns=DEFAULT, guide="builtin", writer=DEFAULT, trigger=DEFAULT, end=("done",)):
-    """Answers for a first run: folder, the five questions, Start, save, then the results menu."""
-    return [str(images), base, learns, guide, writer, trigger, "start", DEFAULT, *end]
+def first_run(images, *, base=DEFAULT, learns=DEFAULT, guide="builtin", writer=("local", DEFAULT),
+              checker=(DEFAULT,), trigger=DEFAULT, end=("done",)):
+    """Answers for a first run: folder, the questions, Start, save, then the results menu."""
+    return [str(images), base, learns, guide, *writer, *checker, trigger, "start", DEFAULT, *end]
 
 
 @pytest.fixture(autouse=True)
@@ -37,9 +43,12 @@ def test_first_run_with_defaults(images):
     assert client.captions[0].model == "qwen3.8:27b" and client.captions[0].think is False  # biggest model suggested
     last, presets = cap.load_presets()
     assert last == "odysseus" and presets["odysseus"].folder == str(images.resolve())
-    assert presets["odysseus"].model == "qwen3.8:27b"
+    assert (presets["odysseus"].writer, presets["odysseus"].model, presets["odysseus"].checker) == \
+        ("local", "qwen3.8:27b", "none")
     assert "3 images found" in ui.said and "Ready to caption 3 images" in ui.said
+    assert "Checked by   nobody" in ui.said
     assert "guides/flux2.md" in ui.said and "guides/README.md" in ui.said  # the guide question shows an example
+    assert "Gemini or OpenAI" in ui.offered["Who should write the captions?"]  # shown, but not yet available
 
 
 def test_repeat_run_is_one_key_press_and_only_captions_new_images(images):
@@ -63,8 +72,8 @@ def test_flagged_captions_can_be_redone(images):
 
 def test_character_lora_with_typed_instruction(images):
     client = FakeClient()
-    start(client, str(images), DEFAULT, "character", "type", "Mention the time of day.", DEFAULT, DEFAULT,
-          "start", DEFAULT, "done")
+    start(client, str(images), DEFAULT, "character", "type", "Mention the time of day.", "local", DEFAULT,
+          DEFAULT, DEFAULT, "start", DEFAULT, "done")
     system = client.captions[0].messages[0]["content"]
     assert "Don't describe the character's face" in system and "Mention the time of day." in system
 
@@ -74,20 +83,32 @@ def test_guideline_file_is_turned_into_a_guide(images, tmp_path):
     raw.write_text("Cookie settings | Sign in\nStart every caption with the subject. Never say anime.")
     guide = "# Lumen captions\n\nPlain.\n\n## Write\n\n- Subject first.\n\n## Leave out\n\n- Style: anime\n\n## Examples\n\nA dog."
     client = FakeClient(converted=guide)
-    ui = start(client, str(images), DEFAULT, DEFAULT, "file", str(raw), DEFAULT, True, DEFAULT, "start", DEFAULT, "done")
+    ui = start(client, str(images), DEFAULT, DEFAULT, "file", str(raw), "local", DEFAULT, DEFAULT, True,
+               DEFAULT, "start", DEFAULT, "done")
     converter = client.calls[0]
     assert converter.model == "qwen3.8:27b" and "Start every caption with the subject" in converter.messages[1]["content"]
     saved = cap.MY_GUIDES_DIR / "lumen.md"
     assert saved.read_text().startswith("# Lumen captions") and "# Lumen captions" in client.captions[0].messages[0]["content"]
     assert cap.load_presets()[1]["odysseus"].guide == str(saved)
-    assert "Turning lumen.txt into a guide" in ui.said
+    assert "Turning lumen.txt into a guide with qwen3.8:27b" in ui.said
+
+
+def test_claude_turns_the_guideline_into_a_guide_when_it_writes(images, tmp_path, claude):
+    raw = tmp_path / "lumen.txt"
+    raw.write_text("Start every caption with the subject.")
+    claude.converted = "# Lumen\n\nPlain.\n\n## Write\n\n- Subject first.\n\n## Examples\n\nA dog."
+    ui = start(FakeClient(), str(images), DEFAULT, DEFAULT, "file", str(raw), "claude", HAIKU, DEFAULT, True,
+               DEFAULT, "start", DEFAULT, "done")
+    assert "Turning lumen.txt into a guide with Claude Haiku 5.5" in ui.said
+    assert (cap.MY_GUIDES_DIR / "lumen.md").read_text().startswith("# Lumen")
 
 
 def test_guideline_that_cant_be_converted_is_used_as_it_is(images, tmp_path):
     raw = tmp_path / "notes.txt"
     raw.write_text("Write short captions.")
     client = FakeClient(converted="Sure! Here are some tips.")
-    ui = start(client, str(images), DEFAULT, DEFAULT, "file", str(raw), DEFAULT, DEFAULT, "start", DEFAULT, "done")
+    ui = start(client, str(images), DEFAULT, DEFAULT, "file", str(raw), "local", DEFAULT, DEFAULT, DEFAULT,
+               "start", DEFAULT, "done")
     assert (cap.MY_GUIDES_DIR / "notes.md").read_text() == "Write short captions."
     assert "Using notes.txt as it is" in ui.said
 
@@ -96,28 +117,29 @@ def test_a_ready_made_guide_file_is_not_converted(images, tmp_path):
     ready = tmp_path / "ready.md"
     ready.write_text("# Ready\n\n## Write\n\n- x\n\n## Examples\n\ny")
     client = FakeClient()
-    start(client, str(images), DEFAULT, DEFAULT, "file", str(ready), DEFAULT, DEFAULT, "start", DEFAULT, "done")
+    start(client, str(images), DEFAULT, DEFAULT, "file", str(ready), "local", DEFAULT, DEFAULT, DEFAULT,
+          "start", DEFAULT, "done")
     assert len(client.calls) == len(client.captions) == 3  # no conversion call
-    ui = start(client, "new", str(images), DEFAULT, DEFAULT, "builtin", DEFAULT, DEFAULT, BACK, "quit")
+    ui = start(client, "new", str(images), DEFAULT, DEFAULT, "builtin", "local", DEFAULT, DEFAULT, DEFAULT, BACK, "quit")
     assert "Use my guide: Ready" in ui.offered["Do you have a captioning guideline for FLUX.2?"]  # offered next time
 
 
 def test_no_model_yet_offers_a_download(images):
     client = FakeClient(models={"qwen:latest": (2, ["completion"])})
-    ui = start(client, str(images), DEFAULT, DEFAULT, "builtin", True, DEFAULT, "start", DEFAULT, "done")
+    ui = start(client, *first_run(images, writer=("local", True)))
     assert client.pulled == [cap.DEFAULT_MODEL] and client.captions[0].model == cap.DEFAULT_MODEL
     assert f"Captions will be written by {cap.DEFAULT_MODEL}" in ui.said
 
 
 def test_declining_the_download_stops_without_saving(images):
     client = FakeClient(models={})
-    start(client, str(images), DEFAULT, DEFAULT, "builtin", False)
+    start(client, str(images), DEFAULT, DEFAULT, "builtin", "local", False)
     assert not client.captions and cap.load_presets() == ("", {})
 
 
 def test_ollama_missing_shows_where_to_get_it(images, monkeypatch):
     monkeypatch.setattr(app_module, "ollama_installed", lambda: False)
-    ui = start(FakeClient(up=False), str(images), DEFAULT, DEFAULT, "builtin", False)
+    ui = start(FakeClient(up=False), str(images), DEFAULT, DEFAULT, "builtin", "local", False)
     assert "https://ollama.com/download" in ui.said
 
 
@@ -130,11 +152,62 @@ def test_ollama_installed_but_not_running_is_started(images, monkeypatch):
     assert "Starting Ollama" in ui.said and len(client.captions) == 3
 
 
+def test_claude_writes_and_claude_checks(images, claude):
+    def reply(model, text, image):
+        if "Caption to check" in text:
+            return f"{GOOD} A crow sits on the tower." if "fix me" in text else "OK"
+        return "Wide Shot of a tower, fix me." if image == "a.png" else GOOD
+    claude.reply = reply
+    client = FakeClient()
+    ui = start(client, *first_run(images, writer=("claude", HAIKU), checker=("claude", HAIKU),
+                                  end=("changes", "done")))
+    assert not client.captions  # Ollama wasn't used
+    writes, checks = claude.calls_by(HAIKU, "low"), claude.calls_by(HAIKU, "medium")
+    assert len(writes) == 3 and len(checks) == 3
+    assert "Claude Haiku 5.5 checked 3 caption(s) and fixed 1." in ui.said
+    assert "before: Wide Shot of a tower, fix me." in ui.said
+    assert "Written by   Claude Haiku 5.5, online (under $0.01)" in ui.said
+    saved = cap.load_presets()[1]["odysseus"]
+    assert (saved.writer, saved.model, saved.checker, saved.check_model) == ("claude", HAIKU, "claude", HAIKU)
+    assert sum(1 for f in (images.parent / "odysseus_captioned").glob("*.txt")
+               if "crow" in f.read_text()) == 1
+
+
+def test_pasting_a_key_when_not_signed_in(images, claude):
+    claude.valid_key = "sk-ant-good"
+    ui = start(FakeClient(), str(images), DEFAULT, DEFAULT, "builtin", "claude", DEFAULT,
+               "key", "sk-ant-wrong",   # rejected
+               "key", "sk-ant-good",    # accepted
+               True,                    # remember it
+               DEFAULT, DEFAULT, "start", DEFAULT, "done")
+    assert "ant auth login" in ui.said and os.environ["ANTHROPIC_API_KEY"] == "sk-ant-good"
+    assert online.KEY_FILE.read_text() == "sk-ant-good"
+    assert claude.calls_by(online.DEFAULT_CLAUDE)  # Opus 5.5 is the default Claude model
+
+
+def test_without_claude_access_a_local_model_can_be_picked_instead(images, claude):
+    claude.valid_key = "sk-ant-good"
+    client = FakeClient()
+    start(client, str(images), DEFAULT, DEFAULT, "builtin", "claude", DEFAULT, BACK,  # choose something else
+          "local", DEFAULT, DEFAULT, DEFAULT, "start", DEFAULT, "done")
+    assert len(client.captions) == 3 and not claude.calls_by(online.DEFAULT_CLAUDE)
+
+
+def test_checking_captions_that_already_exist(images, claude):
+    client = FakeClient()
+    start(client, *first_run(images))
+    claude.reply = "OK"
+    ui = start(client, "again", DEFAULT, "change", "checker", "claude", HAIKU, "results", "check-all", "done")
+    assert len(claude.calls_by(HAIKU, "medium")) == 3
+    assert "Claude Haiku 5.5 checked 3 caption(s) and fixed 0." in ui.said
+    assert any("Check all 3 captions with Claude Haiku 5.5" in str(t) for t in ui.offered["What next?"])
+
+
 def test_change_something_before_starting(images):
     client = FakeClient()
-    start(client, str(images), DEFAULT, DEFAULT, "builtin", DEFAULT, DEFAULT,
+    start(client, str(images), DEFAULT, DEFAULT, "builtin", "local", DEFAULT, DEFAULT, DEFAULT,
           "change", "trigger", "own", DEFAULT,  # the suggested trigger word
-          "change", "writer", "qwen2.5vl:7b",
+          "change", "writer", "local", "qwen2.5vl:7b",
           "start", DEFAULT, "done")
     assert (images.parent / "odysseus_captioned" / "a.txt").read_text().startswith("0dy55eus, ")
     assert client.captions[0].model == "qwen2.5vl:7b"
@@ -143,7 +216,7 @@ def test_change_something_before_starting(images):
 def test_back_returns_home_and_saved_settings_can_be_renamed_and_deleted(images):
     client = FakeClient()
     start(client, *first_run(images))
-    start(client, "new", str(images), DEFAULT, DEFAULT, "builtin", DEFAULT, DEFAULT, BACK, "quit")
+    start(client, "new", str(images), DEFAULT, DEFAULT, "builtin", "local", DEFAULT, DEFAULT, DEFAULT, BACK, "quit")
     assert len(client.captions) == 3  # nothing ran
     cap.save_presets("odysseus", {"odysseus": cap.load_presets()[1]["odysseus"], "other": cap.Settings(folder="/x")})
     start(client, "saved", "odysseus", "rename", "ody", "saved", "other", "delete", True, "quit")

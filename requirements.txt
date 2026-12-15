@@ -1,3 +1,5 @@
 ollama>=0.6
 tqdm>=4.66
 questionary>=2.0
+anthropic>=2.21
+pillow>=10

@@ -1,5 +1,6 @@
-"""The lora-captioner engine: captions folders of images for LoRA training with a local
-vision model running in Ollama.
+"""The lora-captioner engine: captions folders of images for LoRA training with a vision model,
+either running on this computer in Ollama or online (see online.py), and can have a second
+model check the captions.
 
 app.py (the terminal app) and describe_images.py (the command line) are both built on it.
 """
@@ -11,8 +12,10 @@ import json
 import re
 import shutil
 import tomllib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import Iterator, Protocol
 
 import ollama
 from tqdm import tqdm
@@ -89,6 +92,17 @@ CONVERT_PROMPT = """You turn captioning guidelines into caption guides for a LoR
 <two or three example captions, each its own paragraph>
 
 Keep every concrete rule from the guideline (order, length, wording) and nothing else: no website text, no rules it doesn't have. Under Leave out, list only literal words that must never appear in a caption; write anything else to avoid (such as guessing names) as a rule under Write. If the guideline has example captions, copy two or three of them exactly, without any trigger word or token. If it has none, write examples that follow its rules. Reply with the guide only."""
+CHECK_PROMPT = (
+    "You check captions for the images in a LoRA training dataset. Each caption was written to follow the "
+    "captioning guide below. If extra instructions are given, they take priority over the guide."
+)
+CHECK_REQUEST = (
+    "Caption to check:\n<caption>\n{caption}\n</caption>\n\n"
+    "Compare the caption with the image. If it is accurate and follows the guide, reply with exactly: OK\n"
+    "Otherwise reply with the corrected caption only, with no preamble, quotes or markdown. Fix what is wrong "
+    "(the subject, how many there are, the shot size, the angle, positions, actions, details that are not in "
+    "the image, and words the guide says to leave out) and keep everything that is right as it is."
+)
 
 
 class CaptionError(Exception):
@@ -104,8 +118,10 @@ class Settings:
     learns: str = "style"
     guide: str = DEFAULT_GUIDE
     instruction: str = ""
-    writer: str = "local"
+    writer: str = "local"     # who writes: local (Ollama) or claude (Claude API)
     model: str = DEFAULT_MODEL
+    checker: str = "none"     # who checks: none or claude
+    check_model: str = ""
     trigger: str = DEFAULT_TRIGGER
 
     @property
@@ -124,10 +140,32 @@ class Settings:
 
 @dataclass
 class RunResult:
-    captioned: int = 0
+    written: list[str] = field(default_factory=list)  # images captioned in this run
     skipped: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)
     flagged: dict[str, list[str]] = field(default_factory=dict)  # caption file -> words the guide leaves out
+
+    @property
+    def captioned(self) -> int:
+        return len(self.written)
+
+
+@dataclass
+class CheckResult:
+    checked: int = 0
+    changed: dict[str, tuple[str, str]] = field(default_factory=dict)  # caption file -> (before, after)
+    failed: list[tuple[str, str]] = field(default_factory=list)
+
+
+class Model(Protocol):
+    """Something that looks at an image and answers: a model in Ollama, or an online one."""
+
+    label: str
+    workers: int  # how many images it handles at once
+
+    def ask(self, system: str, text: str, image: Path) -> str: ...
+
+    def text(self, system: str, text: str) -> str: ...
 
 
 # --- Folders ---------------------------------------------------------------
@@ -241,19 +279,11 @@ def strip_html(text: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", re.sub(r"[ \t]+", " ", text)).strip()
 
 
-def convert_guideline(client: ollama.Client, model: str, raw: str, think: bool | None = None) -> str:
+def convert_guideline(model: Model, raw: str) -> str:
     """Turn a model maker's captioning guideline (for example a web page saved as text) into a guide."""
     raw = strip_html(raw).strip()
-    response = client.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": CONVERT_PROMPT},
-            {"role": "user", "content": f"<guideline>\n{raw}\n</guideline>"},
-        ],
-        think=think,
-        options=context_options(CONVERT_PROMPT + raw),
-    )
-    guide = re.sub(r"^```[\w-]*\n|\n?```\s*$", "", response.message.content.strip()).strip()
+    answer = model.text(CONVERT_PROMPT, f"<guideline>\n{raw}\n</guideline>")
+    guide = re.sub(r"^```[\w-]*\n|\n?```\s*$", "", answer.strip()).strip()
     if not looks_like_guide(guide):
         raise CaptionError("The model couldn't turn this guideline into a guide, so it will be used as it is.")
     return guide + "\n"
@@ -269,8 +299,8 @@ def save_my_guide(name: str, text: str) -> Path:
 
 # --- Captioning ------------------------------------------------------------
 
-def build_system_prompt(guide: str, instruction: str = "") -> str:
-    prompt = f"{BASE_PROMPT}\n\n<guide>\n{guide}\n</guide>"
+def build_system_prompt(guide: str, instruction: str = "", base: str = BASE_PROMPT) -> str:
+    prompt = f"{base}\n\n<guide>\n{guide}\n</guide>"
     if instruction.strip():
         prompt += f"\n\n<extra_instructions>\n{instruction.strip()}\n</extra_instructions>"
     return prompt
@@ -328,51 +358,157 @@ def vision_models(client: ollama.Client) -> list[tuple[str, int]]:
     return sorted(found, key=lambda item: -item[1])
 
 
-def caption_image(
-    client: ollama.Client, model: str, system_prompt: str, image: Path,
-    think: bool | None = None, options: dict | None = None,
-) -> str:
-    response = client.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": USER_PROMPT, "images": [image.read_bytes()]},
-        ],
-        think=think,  # None leaves the model's default; False turns thinking off
-        options=options or None,
-    )
-    return response.message.content.strip()
+class OllamaModel:
+    """A vision model running in Ollama on this computer. It handles one image at a time."""
+
+    workers = 1
+
+    def __init__(self, client: ollama.Client, name: str, think: bool | None = None):
+        self.client = client
+        self.name = name
+        self.label = name
+        self.think = think  # None leaves the model's default; False turns thinking off
+
+    def ask(self, system: str, text: str, image: Path) -> str:
+        return self._chat(system, {"role": "user", "content": text, "images": [image.read_bytes()]})
+
+    def text(self, system: str, text: str) -> str:
+        return self._chat(system, {"role": "user", "content": text})
+
+    def _chat(self, system: str, message: dict) -> str:
+        response = self.client.chat(
+            model=self.name, messages=[{"role": "system", "content": system}, message],
+            think=self.think, options=context_options(system + message["content"]) or None,
+        )
+        return response.message.content.strip()
+
+
+def open_model(kind: str, name: str, job: str = "write", ollama_client: ollama.Client | None = None) -> Model:
+    """The model that writes or checks: 'local' (Ollama) or 'claude' (the Claude API).
+
+    Raises CaptionError, with what to do, when it can't be used.
+    """
+    if kind == "local":
+        client = ollama_client or connect()
+        think = False if check_model(client, name) else None  # thinking is much slower and not needed here
+        return OllamaModel(client, name, think)
+    if kind == "claude":
+        from online import ClaudeModel  # only needed for online models
+
+        model = ClaudeModel(name, effort="low" if job == "write" else "medium")
+        model.check_access()
+        return model
+    raise CaptionError(f"Unknown kind of model '{kind}'. Use local or claude.")
+
+
+def run_each(items: list, work, workers: int = 1, desc: str = "", progress: bool = True) -> Iterator[tuple]:
+    """Call work(item) for every item, `workers` at a time, and yield (item, answer).
+
+    A call that fails yields its exception instead, so one bad image doesn't stop the rest.
+    """
+    bar = tqdm(total=len(items), desc=desc, unit="img", disable=not progress)
+    try:
+        if workers <= 1:
+            for item in items:
+                try:
+                    answer = work(item)
+                except Exception as error:
+                    answer = error
+                bar.update()
+                yield item, answer
+            return
+        pool = ThreadPoolExecutor(workers)
+        try:
+            futures = {pool.submit(work, item): item for item in items}
+            for future in as_completed(futures):
+                bar.update()
+                error = future.exception()
+                yield futures[future], error if error else future.result()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        bar.close()
+
+
+def clean_reply(text: str) -> str:
+    """One line of caption: no code fences, wrapping quotes, labels or line breaks."""
+    def unquote(value: str) -> str:
+        value = value.strip()
+        return value[1:-1].strip() if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'" else value
+
+    text = unquote(re.sub(r"^```[\w-]*\n|\n?```\s*$", "", text.strip()))
+    text = unquote(re.sub(r"^(corrected |fixed |new )?caption\s*:\s*", "", text, flags=re.I))
+    return " ".join(text.split())
 
 
 def caption_folder(
-    client: ollama.Client, images_dir: Path, out_dir: Path, *, model: str, guide: str,
-    instruction: str = "", trigger: str = DEFAULT_TRIGGER, overwrite: bool = False,
-    only: set[str] | None = None, think: bool | None = None, progress: bool = True,
+    writer: Model, images_dir: Path, out_dir: Path, *, guide: str, instruction: str = "",
+    trigger: str = DEFAULT_TRIGGER, overwrite: bool = False, only: set[str] | None = None, progress: bool = True,
 ) -> RunResult:
     """Copy each image to out_dir and write its caption next to it. `only` limits the run to those image names."""
     system_prompt = build_system_prompt(guide, instruction)
-    options = context_options(system_prompt)
     prefix = trigger_prefix(trigger)
     out_dir.mkdir(parents=True, exist_ok=True)
-    images = [image for image in list_images(images_dir) if only is None or image.name in only]
     result = RunResult()
-    for image in tqdm(images, desc="Captioning", unit="img", disable=not progress):
-        copy = out_dir / image.name
-        if not copy.exists():
-            shutil.copy2(image, copy)
-        caption_file = out_dir / f"{image.stem}.txt"
-        if caption_file.exists() and not overwrite:
+    todo = []
+    for image in list_images(images_dir):
+        if only is not None and image.name not in only:
+            continue
+        if not (out_dir / image.name).exists():
+            shutil.copy2(image, out_dir / image.name)
+        if (out_dir / f"{image.stem}.txt").exists() and not overwrite:
             result.skipped += 1
+        else:
+            todo.append(image)
+    work = lambda image: writer.ask(system_prompt, USER_PROMPT, image)  # noqa: E731
+    for image, answer in run_each(todo, work, writer.workers, "Captioning", progress):
+        if isinstance(answer, Exception):  # the next run retries this image
+            result.failed.append((image.name, str(answer)))
+            tqdm.write(f"[error] {image.name}: {answer}")
             continue
-        try:
-            caption = caption_image(client, model, system_prompt, image, think, options)
-        except Exception as error:  # keep going; the next run retries this image
-            result.failed.append((image.name, str(error)))
-            tqdm.write(f"[error] {image.name}: {error}")
-            continue
-        caption_file.write_text(prefix + caption, encoding="utf-8")
-        result.captioned += 1
+        (out_dir / f"{image.stem}.txt").write_text(prefix + clean_reply(answer), encoding="utf-8")
+        result.written.append(image.name)
     result.flagged = flag_captions(out_dir, leave_out_terms(guide))
+    return result
+
+
+def check_folder(
+    checker: Model, out_dir: Path, *, guide: str, instruction: str = "", trigger: str = DEFAULT_TRIGGER,
+    only: set[str] | None = None, progress: bool = True,
+) -> CheckResult:
+    """A second model compares each caption with its image and fixes what's wrong.
+
+    `only` limits it to those image names. It works on the captioned copy in out_dir.
+    """
+    system_prompt = build_system_prompt(guide, instruction, base=CHECK_PROMPT)
+    prefix = trigger_prefix(trigger)
+    pairs = [(image, out_dir / f"{image.stem}.txt") for image in list_images(out_dir)
+             if (out_dir / f"{image.stem}.txt").exists() and (only is None or image.name in only)]
+
+    def work(pair: tuple[Path, Path]) -> tuple[str, str]:
+        image, caption_file = pair
+        caption = caption_file.read_text(encoding="utf-8").strip()
+        if prefix and caption.startswith(prefix):
+            caption = caption[len(prefix):]
+        return caption, checker.ask(system_prompt, CHECK_REQUEST.format(caption=caption), image)
+
+    result = CheckResult()
+    for (image, caption_file), answer in run_each(pairs, work, checker.workers, "Checking", progress):
+        if isinstance(answer, Exception):
+            result.failed.append((image.name, str(answer)))
+            tqdm.write(f"[error] {image.name}: {answer}")
+            continue
+        before, reply = answer
+        result.checked += 1
+        if re.fullmatch(r"\W*ok\W*", reply, re.I):
+            continue
+        after = clean_reply(reply)
+        if len(after.split()) < max(5, len(before.split()) // 4) or len(after) > 4 * len(before) + 300:
+            result.failed.append((image.name, "the checker's answer didn't look like a caption, so it was ignored"))
+            continue
+        if after != before:
+            caption_file.write_text(prefix + after, encoding="utf-8")
+            result.changed[caption_file.name] = (before, after)
     return result
 
 

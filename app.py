@@ -19,6 +19,7 @@ from questionary import Choice
 from tqdm import tqdm
 
 import captioner as cap
+import online
 
 OLLAMA_DOWNLOAD = "https://ollama.com/download"
 GUIDE_EXAMPLE = cap.GUIDES_DIR / "flux2.md"
@@ -46,6 +47,9 @@ class UI:
 
     def confirm(self, message, default=True):
         return questionary.confirm(message, default=default, style=STYLE).unsafe_ask()
+
+    def password(self, message):
+        return questionary.password(message, style=STYLE).unsafe_ask()
 
     def say(self, text=""):
         print(text)
@@ -93,6 +97,7 @@ class App:
         self.ask_guide(settings)
         if not self.ask_writer(settings):
             return "stop"
+        self.ask_checker(settings)
         self.finish_guide(settings)
         settings.trigger = self.ask_trigger(settings)
         return self.review_and_run(settings, None, presets)
@@ -107,8 +112,6 @@ class App:
         else:
             self.ui.say(f"  The saved folder {short(settings.images_dir)} isn't there any more, or has no images.")
             settings.folder = str(self.ask_folder())
-        if not self.ensure_ollama():
-            return "stop"
         return self.review_and_run(settings, name, presets)
 
     def review_and_run(self, settings: cap.Settings, name: str | None, presets: dict[str, cap.Settings]) -> str:
@@ -135,38 +138,52 @@ class App:
                                      caption=action != "results")
 
     def run_and_show(self, settings: cap.Settings, name: str, overwrite: bool, caption: bool) -> str:
-        client = self.ensure_ollama()
-        if client is None:
-            return "stop"
         try:
             guide = cap.load_guide(settings.guide)
-            think = False if cap.check_model(client, settings.model) else None
+            writer = self.open(settings.writer, settings.model, "write")
+            checker = self.open(settings.checker, settings.check_model, "check") if settings.checker != "none" else None
         except cap.CaptionError as error:
             self.ui.say(f"  {error}")
             return "stop"
+        check = None
         if caption:
             self.ui.say("")
             result = cap.caption_folder(
-                client, settings.images_dir, settings.output_dir, model=settings.model, guide=guide,
-                instruction=settings.instructions(), trigger=settings.trigger, overwrite=overwrite, think=think,
+                writer, settings.images_dir, settings.output_dir, guide=guide,
+                instruction=settings.instructions(), trigger=settings.trigger, overwrite=overwrite,
             )
+            if checker and result.written:
+                check = self.check(checker, settings, guide, set(result.written))
+                result.flagged = cap.flag_captions(settings.output_dir, cap.leave_out_terms(guide))
         else:
             result = cap.RunResult(flagged=cap.flag_captions(settings.output_dir, cap.leave_out_terms(guide)))
-        return self.results(settings, name, result, guide, think)
+        return self.results(settings, name, result, check, guide, writer, checker)
 
-    def results(self, settings, name, result, guide, think) -> str:
+    def check(self, checker, settings: cap.Settings, guide: str, only: set[str] | None) -> cap.CheckResult:
+        self.ui.say("")
+        return cap.check_folder(checker, settings.output_dir, guide=guide, instruction=settings.instructions(),
+                                trigger=settings.trigger, only=only)
+
+    def results(self, settings, name, result, check, guide, writer, checker) -> str:
         while True:
             total = len(list(settings.output_dir.glob("*.txt")))
             self.ui.say(f"\n  Done: {total} captions in {short(settings.output_dir)}")
-            for image, error in result.failed:
-                self.ui.say(f"    Couldn't caption {image}: {error}")
+            for image, error in result.failed + (check.failed if check else []):
+                self.ui.say(f"    {image}: {error}")
+            if check:
+                self.ui.say(f"  {checker.label} checked {check.checked} caption(s) and fixed {len(check.changed)}.")
             if result.flagged:
                 self.ui.say(f"  {len(result.flagged)} caption(s) use words the guide says to leave out:")
                 for caption_file, words in list(result.flagged.items())[:10]:
                     self.ui.say(f"    {caption_file}: {', '.join(words)}")
             choices = [Choice("Open the folder", "open")]
+            if check and check.changed:
+                choices.append(Choice(f"Show what the check changed ({len(check.changed)})", "changes"))
             if result.flagged:
                 choices.append(Choice(f"Redo the {len(result.flagged)} flagged caption(s)", "redo"))
+            if checker and (check is None or check.checked < total):
+                cost = estimate(settings.check_model, "check", total) if settings.checker == "claude" else "free"
+                choices.append(Choice(f"Check all {total} captions with {checker.label}   {cost}", "check-all"))
             if settings.base_model == "flux2":
                 choices.append(Choice("Make an AI-Toolkit config for this dataset", "ai-toolkit"))
             choices.append(Choice("Done", "done"))
@@ -175,15 +192,21 @@ class App:
                 return "done"
             if action == "open":
                 open_folder(settings.output_dir)
+            elif action == "changes":
+                for caption_file, (before, after) in check.changed.items():
+                    self.ui.say(f"\n  {caption_file}\n    before: {before}\n    after:  {after}")
+            elif action == "check-all":
+                check = self.check(checker, settings, guide, None)
+                result.flagged = cap.flag_captions(settings.output_dir, cap.leave_out_terms(guide))
             elif action == "redo":
                 words = sorted({word for found in result.flagged.values() for word in found})
                 only = {image.name for image in cap.list_images(settings.images_dir)
                         if f"{image.stem}.txt" in result.flagged}
                 extra = f"Never use these words: {', '.join(words)}."
                 result = cap.caption_folder(
-                    self.client, settings.images_dir, settings.output_dir, model=settings.model, guide=guide,
+                    writer, settings.images_dir, settings.output_dir, guide=guide,
                     instruction="\n".join(p for p in (settings.instructions(), extra) if p),
-                    trigger=settings.trigger, overwrite=True, only=only, think=think,
+                    trigger=settings.trigger, overwrite=True, only=only,
                 )
             elif action == "ai-toolkit":
                 trigger_word = settings.trigger
@@ -232,7 +255,10 @@ class App:
         ]
         if settings.instruction:
             lines.append(f"    Extra        {settings.instruction[:70]}")
-        lines += [f"    Written by   {settings.model} on this computer",
+        checked = who(settings.checker, settings.check_model, "check", count) if settings.checker != "none" \
+            else "nobody (words the guide leaves out are flagged)"
+        lines += [f"    Written by   {who(settings.writer, settings.model, 'write', count)}",
+                  f"    Checked by   {checked}",
                   f"    Saved to     {short(settings.output_dir)}"]
         if done:
             lines.append(f"    ({done} already have captions)")
@@ -242,8 +268,8 @@ class App:
         choice = self.ui.select("What do you want to change?", [
             Choice("Folder", "folder"), Choice("Model you're training on", "base"),
             Choice("What the LoRA learns", "learns"), Choice("Caption guide", "guide"),
-            Choice("Model that writes the captions", "writer"), Choice("Trigger word", "trigger"),
-            Choice("Nothing, go back", BACK),
+            Choice("Who writes the captions", "writer"), Choice("Who checks the captions", "checker"),
+            Choice("Trigger word", "trigger"), Choice("Nothing, go back", BACK),
         ])
         if choice == "folder":
             settings.folder = str(self.ask_folder())
@@ -256,10 +282,11 @@ class App:
             settings.learns = self.ask_learns(settings.learns)
         elif choice == "guide":
             self.ask_guide(settings)
-            if self.pending_guideline and self.ensure_ollama():
-                self.finish_guide(settings)
+            self.finish_guide(settings)
         elif choice == "writer":
             self.ask_writer(settings)
+        elif choice == "checker":
+            self.ask_checker(settings)
         elif choice == "trigger":
             settings.trigger = self.ask_trigger(settings)
 
@@ -326,16 +353,14 @@ class App:
             settings.guide = relative(cap.save_my_guide(path.stem, raw))
             self.ui.say(f"  That's already a guide. Saved it as {settings.guide}.")
             return
-        models = cap.vision_models(self.client)
         guide = None
-        if models:
-            model = models[0][0]  # the biggest model converts most faithfully
-            self.ui.say(f"  Turning {path.name} into a guide with {model}...")
-            try:
-                think = False if cap.check_model(self.client, model) else None
-                guide = cap.convert_guideline(self.client, model, raw, think=think)
-            except cap.CaptionError as error:
-                self.ui.say(f"  {error}")
+        try:
+            converter = self.converter(settings)
+            if converter:
+                self.ui.say(f"  Turning {path.name} into a guide with {converter.label}...")
+                guide = cap.convert_guideline(converter, raw)
+        except cap.CaptionError as error:
+            self.ui.say(f"  {error}")
         if guide:
             self.ui.say("\n" + "\n".join(f"    {line}" for line in guide.splitlines()) + "\n")
             if self.ui.confirm("Use this guide?"):
@@ -345,7 +370,84 @@ class App:
         settings.guide = relative(cap.save_my_guide(path.stem, raw))
         self.ui.say(f"  Using {path.name} as it is (saved as {settings.guide}).")
 
+    def converter(self, settings: cap.Settings):
+        """Who turns a guideline into a guide: Claude when it writes the captions, else the biggest local model."""
+        if settings.writer == "claude":
+            return cap.open_model("claude", settings.model)
+        models = cap.vision_models(self.client) if self.ensure_ollama() else []
+        return cap.open_model("local", models[0][0], ollama_client=self.client) if models else None
+
     def ask_writer(self, settings: cap.Settings) -> bool:
+        """Local model or Claude. Asks again if Claude can't be signed in to, so a local model can be picked."""
+        while True:
+            kind = self.ui.select("Who should write the captions?", [
+                Choice("A model on this computer (Ollama)   free, and the images stay here", "local"),
+                Choice(f"Claude, online   about {dollars(online.cost_per_100('claude-haiku-5-5'))} to "
+                       f"{dollars(online.cost_per_100('claude-opus-5-5'))} per 100 images", "claude"),
+                Choice("Gemini or OpenAI", "later", disabled="coming soon"),
+            ], default=settings.writer if settings.writer in ("local", "claude") else None)
+            if kind == "local":
+                if not self.ask_local_model(settings):
+                    return False
+                settings.writer = "local"
+                return True
+            current = settings.model if settings.writer == "claude" else online.DEFAULT_CLAUDE
+            model = self.ask_claude_model("write", current)
+            if self.ensure_claude(model):
+                settings.writer, settings.model = "claude", model
+                return True
+
+    def ask_checker(self, settings: cap.Settings) -> None:
+        while True:
+            kind = self.ui.select("Who should check the captions?", [
+                Choice("Nobody   words the guide leaves out are flagged for free", "none"),
+                Choice("Claude, online   looks at every image again and fixes mistakes", "claude"),
+                Choice("Gemini or OpenAI", "later", disabled="coming soon"),
+            ], default=settings.checker if settings.checker in ("none", "claude") else "none")
+            if kind == "none":
+                settings.checker, settings.check_model = "none", ""
+                return
+            model = self.ask_claude_model("check", settings.check_model or online.DEFAULT_CLAUDE)
+            if self.ensure_claude(model):
+                settings.checker, settings.check_model = "claude", model
+                return
+
+    def ask_claude_model(self, job: str, default: str) -> str:
+        notes = {"claude-opus-5-5": "most accurate · ", "claude-haiku-5-5": "fastest · "}
+        choices = [Choice(f"{online.model_name(model)}   {notes.get(model, '')}"
+                          f"about {dollars(online.cost_per_100(model, job))} per 100 images", model)
+                   for model in online.CLAUDE_MODELS]
+        task = "write" if job == "write" else "check"
+        return self.ui.select(f"Which Claude model should {task} the captions?", choices,
+                              default=default if default in online.CLAUDE_MODELS else online.DEFAULT_CLAUDE)
+
+    def ensure_claude(self, model: str) -> bool:
+        """Check the Claude API sign-in, and offer to paste a key when there is none."""
+        while True:
+            try:
+                online.ClaudeModel(model).check_access()
+                return True
+            except cap.CaptionError as error:
+                self.ui.say(f"  {error}")
+            choice = self.ui.select("What now?", [Choice("Paste an API key", "key"),
+                                                  Choice("Choose something else", BACK)])
+            if choice == BACK:
+                return False
+            key = (self.ui.password("API key (starts with sk-ant-):") or "").strip()
+            if not key:
+                continue
+            os.environ["ANTHROPIC_API_KEY"] = key
+            try:
+                online.ClaudeModel(model).check_access()
+            except cap.CaptionError as error:
+                self.ui.say(f"  {error}")
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+                continue
+            if self.ui.confirm("Remember this key on this computer, so you don't have to paste it again?"):
+                self.ui.say(f"  Saved in {short(online.save_key(key))}, readable only by you.")
+            return True
+
+    def ask_local_model(self, settings: cap.Settings) -> bool:
         if not self.ensure_ollama():
             return False
         models = cap.vision_models(self.client)
@@ -365,7 +467,6 @@ class App:
             return True
         self.ui.say("  Bigger models write more accurate captions; smaller ones are faster.")
         choices = [Choice(f"{name}   {size / 1e9:.0f} GB", name) for name, size in models]
-        choices.append(Choice("Online providers (Claude, Codex...)", "online", disabled="coming soon"))
         default = settings.model if settings.model in names else names[0]
         settings.model = self.ui.select("Which model should write the captions?", choices, default=default)
         return True
@@ -392,6 +493,14 @@ class App:
         presets[name] = settings
         cap.save_presets(name, presets)
         return name
+
+    def open(self, kind: str, name: str, job: str):
+        """The model that writes or checks, ready to use."""
+        if kind == "local":
+            if not self.ensure_ollama():
+                raise cap.CaptionError("Ollama isn't running, so the model on this computer can't be used.")
+            return cap.open_model("local", name, job, ollama_client=self.client)
+        return cap.open_model(kind, name, job)
 
     def ensure_ollama(self):
         """Make sure Ollama is installed and running; start it if needed."""
@@ -510,7 +619,24 @@ def label(table: dict, key: str) -> str:
 
 
 def describe(settings: cap.Settings) -> str:
-    return f"{label(cap.BASE_MODELS, settings.base_model).split(' (')[0]} · {settings.learns} · {settings.model}"
+    writer = online.model_name(settings.model) if settings.writer == "claude" else settings.model
+    return f"{label(cap.BASE_MODELS, settings.base_model).split(' (')[0]} · {settings.learns} · {writer}"
+
+
+def dollars(amount: float) -> str:
+    return "under $0.01" if amount < 0.01 else f"${amount:.2f}"
+
+
+def estimate(model: str, job: str, count: int) -> str:
+    """Rough cost of `count` images with a Claude model."""
+    amount = online.cost_per_100(model, job) * count / 100
+    return "under $0.01" if amount < 0.01 else f"about ${amount:.2f}"
+
+
+def who(kind: str, model: str, job: str, count: int) -> str:
+    if kind == "claude":
+        return f"{online.model_name(model)}, online ({estimate(model, job, count)})"
+    return f"{model} on this computer"
 
 
 def not_empty(text: str):
@@ -522,6 +648,7 @@ def main() -> int:
         print("The app asks questions, so it needs a terminal. "
               "For scripts and agents, use the command line: python3 describe_images.py --help")
         return 2
+    online.load_saved_key()
     try:
         App(UI()).run()
     except KeyboardInterrupt:

@@ -12,11 +12,14 @@ import sys
 from pathlib import Path
 
 import captioner as cap
+import online
+
+DEFAULT_MODELS = {"local": cap.DEFAULT_MODEL, "claude": online.DEFAULT_CLAUDE}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Caption LoRA training images with a local Ollama vision model.",
+        description="Caption LoRA training images with a vision model on this computer (Ollama) or online (Claude).",
         epilog="For a guided version that asks questions instead, run: python3 app.py",
     )
     parser.add_argument(
@@ -32,7 +35,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "or output/ for dataset folders)",
     )
     parser.add_argument("--dataset", help="caption only this folder inside --input")
-    parser.add_argument("--model", help=f"Ollama model that can read images (default: {cap.DEFAULT_MODEL})")
+    parser.add_argument(
+        "--writer", choices=["local", "claude"],
+        help="who writes the captions: local (Ollama on this computer, the default) or claude (the Claude API)",
+    )
+    parser.add_argument(
+        "--model",
+        help=f"the writer's model (default: {cap.DEFAULT_MODEL} for local, {online.DEFAULT_CLAUDE} for claude)",
+    )
+    parser.add_argument(
+        "--checker", choices=["none", "claude"],
+        help="who checks the captions against the images afterwards: none (the default) or claude",
+    )
+    parser.add_argument("--check-model", help=f"the checker's model (default: {online.DEFAULT_CLAUDE})")
     parser.add_argument(
         "--guide",
         help=f"built-in guide ({', '.join(cap.builtin_guides())}) or the path to your own guide file "
@@ -74,8 +89,18 @@ def plan_jobs(args: argparse.Namespace, preset: cap.Settings | None) -> list[tup
     )
 
 
+def pick_model(kind: str, given: str | None, saved_kind: str, saved_model: str) -> str:
+    """The model named on the command line, else the saved one if it's for the same kind, else the default."""
+    if given:
+        return given
+    if kind == saved_kind and saved_model:
+        return saved_model
+    return DEFAULT_MODELS.get(kind, "")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    online.load_saved_key()
     try:
         preset = None
         if args.preset:
@@ -85,29 +110,43 @@ def main(argv: list[str] | None = None) -> int:
                 raise cap.CaptionError(f"No saved settings called '{args.preset}'. Saved settings: {saved}.")
             preset = presets[args.preset]
         settings = preset or cap.Settings()
-        model = args.model or settings.model
+        writer_kind = args.writer or settings.writer
+        checker_kind = args.checker or settings.checker
         guide_name = args.guide or settings.guide
         guide = cap.load_guide(guide_name)
         instruction = "\n".join(part for part in (settings.instructions(), (args.instruction or "").strip()) if part)
         trigger = settings.trigger if args.trigger is None else args.trigger
         jobs = plan_jobs(args, preset)
-        client = cap.connect()
-        think = False if cap.check_model(client, model) else None  # thinking is much slower and not needed here
+        writer = cap.open_model(writer_kind, pick_model(writer_kind, args.model, settings.writer, settings.model))
+        checker = None
+        if checker_kind != "none":
+            check_model = pick_model(checker_kind, args.check_model, settings.checker, settings.check_model)
+            checker = cap.open_model(checker_kind, check_model, job="check")
     except cap.CaptionError as error:
         sys.exit(str(error))
 
-    print(f"Captioning {len(jobs)} folder(s) with {model}, guide: {guide_name}")
+    checked_by = f", checked by {checker.label}" if checker else ""
+    print(f"Captioning {len(jobs)} folder(s) with {writer.label}{checked_by}, guide: {guide_name}")
     failed = 0
     for images_dir, out_dir in jobs:
         if not cap.list_images(images_dir):
             print(f"{images_dir.name}: no images, skipped.")
             continue
         result = cap.caption_folder(
-            client, images_dir, out_dir, model=model, guide=guide, instruction=instruction,
-            trigger=trigger, overwrite=args.overwrite, think=think,
+            writer, images_dir, out_dir, guide=guide, instruction=instruction, trigger=trigger,
+            overwrite=args.overwrite,
         )
         failed += len(result.failed)
         print(f"{images_dir.name}: {result.captioned} captioned, {result.skipped} already done -> {out_dir}")
+        if checker and result.written:
+            check = cap.check_folder(
+                checker, out_dir, guide=guide, instruction=instruction, trigger=trigger, only=set(result.written),
+            )
+            failed += len(check.failed)
+            print(f"  {checker.label} checked {check.checked} caption(s) and fixed {len(check.changed)}")
+            for caption_file in check.changed:
+                print(f"    fixed {caption_file}")
+            result.flagged = cap.flag_captions(out_dir, cap.leave_out_terms(guide))
         for caption_file, words in result.flagged.items():
             print(f"  {caption_file} uses words the guide says to leave out: {', '.join(words)}")
     if failed:
