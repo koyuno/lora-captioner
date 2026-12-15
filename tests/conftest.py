@@ -113,16 +113,16 @@ def claude(monkeypatch):
 
 
 class FakeSession:
-    """Stands in for claude_code.open_session: `act(prompt, folder)` does what Claude Code would do there."""
+    """Stands in for agents.open_session: `act(job, folder)` does what the agent would do there."""
 
     def __init__(self, act=None):
         self.act = act
         self.calls = []
 
-    def __call__(self, prompt, folder, model):
-        self.calls.append((prompt, folder, model))
+    def __call__(self, kind, job, folder, model):
+        self.calls.append(SimpleNamespace(kind=kind, job=job, folder=folder, model=model))
         if self.act:
-            self.act(prompt, folder)
+            self.act(job, folder)
         return 0
 
 

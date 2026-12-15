@@ -118,9 +118,9 @@ class Settings:
     learns: str = "style"
     guide: str = DEFAULT_GUIDE
     instruction: str = ""
-    writer: str = "local"     # who writes: local (Ollama), claude-code (Claude plan) or claude (Claude API)
-    model: str = DEFAULT_MODEL
-    checker: str = "none"     # who checks: none, claude-code or claude
+    writer: str = "local"     # local (Ollama), an agent (claude-code, gemini-cli, antigravity) or claude (API)
+    model: str = DEFAULT_MODEL  # empty: the agent uses the model chosen in it
+    checker: str = "none"     # none, an agent or claude
     check_model: str = ""
     trigger: str = DEFAULT_TRIGGER
 
@@ -398,8 +398,6 @@ def open_model(kind: str, name: str, job: str = "write", ollama_client: ollama.C
         model = ClaudeModel(name, effort="low" if job == "write" else "medium")
         model.check_access()
         return model
-    if kind == "claude-code":
-        raise CaptionError("Claude Code works from the app, where you can watch it: run start.command or python3 app.py.")
     raise CaptionError(f"Unknown kind of model '{kind}'. Use local or claude.")
 
 

@@ -6,8 +6,8 @@ import pytest
 import yaml
 
 import app as app_module
+import agents
 import captioner as cap
-import claude_code
 import online
 from app import BACK, App, clean_path
 from conftest import DEFAULT, GOOD, FakeClient, FakeSession, ScriptedUI
@@ -32,12 +32,12 @@ def first_run(images, *, base=DEFAULT, learns=DEFAULT, guide="builtin", writer=(
 def no_side_effects(monkeypatch):
     opened = []
     monkeypatch.setattr(app_module, "open_folder", opened.append)
-    monkeypatch.setattr(claude_code, "installed", lambda: True)
+    monkeypatch.setattr(agents, "installed", lambda kind: True)
     return opened
 
 
-def caption_missing(prompt, folder, text=f"[trigger], {GOOD}"):
-    """What Claude Code does when asked to write: a caption for every image that has none."""
+def caption_missing(job, folder, text=f"[trigger], {GOOD}"):
+    """What an agent does when asked to write: a caption for every image that has none."""
     for image in cap.list_images(folder):
         if not (folder / f"{image.stem}.txt").exists():
             (folder / f"{image.stem}.txt").write_text(text)
@@ -57,7 +57,7 @@ def test_first_run_with_defaults(images):
     assert "3 images found" in ui.said and "Ready to caption 3 images" in ui.said
     assert "Checked by   nobody" in ui.said
     assert "guides/flux2.md" in ui.said and "guides/README.md" in ui.said  # the guide question shows an example
-    assert "Gemini or OpenAI" in ui.offered["Who should write the captions?"]  # shown, but not yet available
+    assert "Codex" in ui.offered["Who should write the captions?"]  # shown, but not yet available
 
 
 def test_repeat_run_is_one_key_press_and_only_captions_new_images(images):
@@ -215,57 +215,101 @@ def test_checking_captions_that_already_exist(images, claude):
 def test_claude_code_writes_with_your_plan(images):
     session = FakeSession(caption_missing)
     ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku")), session=session)
-    prompt, folder, model = session.calls[0]
-    assert folder == images.parent / "odysseus_captioned" and model == "haiku"
-    assert "lora-captioner skill" in prompt and "Caption these 3 images" in prompt and "a.png, b.jpg, c.webp" in prompt
-    assert 'starting with "[trigger], "' in prompt and "# FLUX.2 style captions" in prompt  # the guide is in the job
-    assert "Opening Claude Code to write 3 captions, with your Claude plan." in ui.said and "/exit" in ui.said
+    call = session.calls[0]
+    assert (call.kind, call.folder, call.model) == ("claude-code", images.parent / "odysseus_captioned", "haiku")
+    assert call.job.startswith("# Caption 3 images") and "these images in this folder: a.png, b.jpg, c.webp" in call.job
+    assert 'starting with "[trigger], "' in call.job and "# FLUX.2 style captions" in call.job  # the guide is in the job
+    assert "Opening Claude Code to write 3 captions, with your Claude plan." in ui.said
+    assert 'press the down arrow to pick "Yes, I trust this folder"' in ui.said and "type /exit to come back" in ui.said
     assert "Done: 3 captions" in ui.said and "Written by   Claude Code (Claude Haiku), with your Claude plan" in ui.said
     saved = cap.load_presets()[1]["odysseus"]
     assert (saved.writer, saved.model) == ("claude-code", "haiku")
-    # It doesn't offer Claude Code as the checker too: it already looked at every image.
-    assert not any("look at every image" in str(t) for t in ui.offered["Who should check the captions?"])
+    # Claude Code isn't offered as the checker too: it already looked at every image. The other agents are.
+    checkers = ui.offered["Who should check the captions?"]
+    assert not any("Claude Code" in str(title) for title in checkers)
+    assert any("Gemini CLI" in str(title) for title in checkers)
 
 
-def test_unfinished_claude_code_work_is_reported_and_continued_later(images):
-    def caption_one(prompt, folder):
+def test_gemini_cli_writes_with_the_model_chosen_in_it(images):
+    session = FakeSession(caption_missing)
+    ui = start(FakeClient(), *first_run(images, writer=("gemini-cli",)), session=session)  # no model question
+    call = session.calls[0]
+    assert (call.kind, call.model) == ("gemini-cli", "") and call.job.startswith("# Caption 3 images")
+    assert "Opening Gemini CLI to write 3 captions, with your Google account." in ui.said
+    assert "trust the folder" not in ui.said  # it doesn't ask
+    assert "Written by   Gemini CLI, with your Google account" in ui.said and "Done: 3 captions" in ui.said
+    saved = cap.load_presets()[1]["odysseus"]
+    assert (saved.writer, saved.model) == ("gemini-cli", "")
+
+
+def test_unfinished_agent_work_is_reported_and_continued_later(images):
+    def caption_one(job, folder):
         (folder / "a.txt").write_text(f"[trigger], {GOOD}")
     session = FakeSession(caption_one)
     ui = start(FakeClient(), *first_run(images, writer=("claude-code", DEFAULT)), session=session)
     assert "b.jpg: no caption yet; run again to finish it" in ui.said
     session.act = caption_missing
     start(FakeClient(), "again", DEFAULT, "start", "done", session=session)
-    second_prompt = session.calls[1][0]
-    assert "Caption these 2 images" in second_prompt and "a.png" not in second_prompt
+    second = session.calls[1].job
+    assert second.startswith("# Caption 2 images") and "a.png" not in second
+
+
+def test_an_agent_that_doesnt_open_is_reported(images):
+    def fail(job, folder):
+        raise cap.CaptionError("Antigravity CLI didn't open: no such file")
+    ui = start(FakeClient(), *first_run(images, writer=("antigravity",)), session=FakeSession(fail))
+    assert "Antigravity CLI didn't open: no such file" in ui.said
+    assert "a.png: no caption yet; run again to finish it" in ui.said
 
 
 def test_claude_code_checks_captions_from_a_local_model(images):
-    def fix_b(prompt, folder):
+    def fix_b(job, folder):
         (folder / "b.txt").write_text("[trigger], A tower with a crow on top.")
     session = FakeSession(fix_b)
     client = FakeClient()
     ui = start(client, *first_run(images, checker=("claude-code", DEFAULT), end=("changes", "done")), session=session)
-    prompt, folder, model = session.calls[0]
-    assert len(client.captions) == 3 and model == "opus"  # the local model wrote, Claude Code (Opus) checked
-    assert "Check these 3 images" in prompt and 'keep "[trigger], " at the start' in prompt
+    call = session.calls[0]
+    assert len(client.captions) == 3 and call.model == "opus"  # the local model wrote, Claude Code (Opus) checked
+    assert call.job.startswith("# Check 3 captions") and 'keep "[trigger], " at the start' in call.job
     assert "Claude Code (Claude Opus) checked 3 caption(s) and fixed 1." in ui.said
     assert "after:  A tower with a crow on top." in ui.said
 
 
-def test_flagged_captions_are_redone_by_claude_code(images):
-    def write(prompt, folder):
-        caption_missing(prompt, folder, "[trigger], A painterly tower." if len(session.calls) == 1 else f"[trigger], {GOOD}")
+def test_antigravity_checks_what_claude_code_wrote(images):
+    def act(job, folder):
+        if job.startswith("# Caption"):
+            caption_missing(job, folder)
+        else:
+            (folder / "c.txt").write_text("[trigger], A tower at night.")
+    session = FakeSession(act)
+    ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku"), checker=("antigravity",)),
+               session=session)
+    assert [(call.kind, call.model) for call in session.calls] == [("claude-code", "haiku"), ("antigravity", "")]
+    assert "Opening Antigravity CLI to check 3 captions, with your Google account." in ui.said
+    assert 'press Enter for "Yes, I trust this folder"' in ui.said
+    assert "Antigravity CLI checked 3 caption(s) and fixed 1." in ui.said
+    assert "Checked by   Antigravity CLI, with your Google account" in ui.said
+
+
+def test_flagged_captions_are_redone_by_the_agent(images):
+    def write(job, folder):
+        caption_missing(job, folder, "[trigger], A painterly tower." if len(session.calls) == 1 else f"[trigger], {GOOD}")
     session = FakeSession(write)
     start(FakeClient(), *first_run(images, writer=("claude-code", DEFAULT), end=("redo", "done")), session=session)
-    redo_prompt = session.calls[1][0]
-    assert "Never use these words: painterly." in redo_prompt and "Caption these 3 images" in redo_prompt
+    redo = session.calls[1].job
+    assert "Never use these words: painterly." in redo and redo.startswith("# Caption 3 images")
     assert (images.parent / "odysseus_captioned" / "a.txt").read_text() == f"[trigger], {GOOD}"
 
 
-def test_claude_code_must_be_installed(images, monkeypatch):
-    monkeypatch.setattr(claude_code, "installed", lambda: False)
-    with pytest.raises(AssertionError, match="isn't offered"):
+def test_only_installed_agents_are_offered(images, monkeypatch):
+    monkeypatch.setattr(agents, "installed", lambda kind: kind == "antigravity")
+    with pytest.raises(AssertionError, match=r"'claude-code' isn't offered .*\['local', 'antigravity', 'claude'\]"):
         start(FakeClient(), str(images), DEFAULT, DEFAULT, "builtin", "claude-code")
+    monkeypatch.setattr(agents, "installed", lambda kind: False)
+    ui = start(FakeClient(), *first_run(images))
+    writers = ui.offered["Who should write the captions?"]
+    assert "An AI agent with your plan (Claude Code, Gemini CLI, Antigravity CLI)" in writers  # disabled: none installed
+    assert not any("with your Claude plan" in str(title) for title in writers)
 
 
 def test_change_something_before_starting(images):

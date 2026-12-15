@@ -18,8 +18,8 @@ import questionary
 from questionary import Choice
 from tqdm import tqdm
 
+import agents
 import captioner as cap
-import claude_code
 import online
 
 OLLAMA_DOWNLOAD = "https://ollama.com/download"
@@ -57,10 +57,10 @@ class UI:
 
 
 class App:
-    def __init__(self, ui: UI, connect=cap.connect, session=claude_code.open_session):
+    def __init__(self, ui: UI, connect=cap.connect, session=agents.open_session):
         self.ui = ui
         self.connect = connect
-        self.session = session  # opens Claude Code; tests swap in a fake
+        self.session = session  # opens an agent such as Claude Code; tests swap in a fake
         self.client = None
         self.writer = self.checker = None
         self.pending_guideline: Path | None = None
@@ -143,9 +143,9 @@ class App:
     def run_and_show(self, settings: cap.Settings, name: str, overwrite: bool, caption: bool) -> str:
         try:
             guide = cap.load_guide(settings.guide)
-            if settings.writer != "claude-code":
+            if settings.writer not in agents.AGENTS:
                 self.writer = self.open(settings.writer, settings.model, "write")
-            if settings.checker not in ("none", "claude-code"):
+            if settings.checker != "none" and settings.checker not in agents.AGENTS:
                 self.checker = self.open(settings.checker, settings.check_model, "check")
         except cap.CaptionError as error:
             self.ui.say(f"  {error}")
@@ -163,40 +163,40 @@ class App:
     def write(self, settings: cap.Settings, guide: str, overwrite: bool = False, only: set[str] | None = None,
               extra: str = "") -> cap.RunResult:
         instruction = "\n".join(part for part in (settings.instructions(), extra) if part)
-        if settings.writer == "claude-code":
-            return self.claude_code_write(settings, guide, instruction, overwrite, only)
+        if settings.writer in agents.AGENTS:
+            return self.agent_write(settings, guide, instruction, overwrite, only)
         self.ui.say("")
         return cap.caption_folder(self.writer, settings.images_dir, settings.output_dir, guide=guide,
                                   instruction=instruction, trigger=settings.trigger, overwrite=overwrite, only=only)
 
     def check(self, settings: cap.Settings, guide: str, only: set[str] | None) -> cap.CheckResult:
-        if settings.checker == "claude-code":
-            return self.claude_code_check(settings, guide, only)
+        if settings.checker in agents.AGENTS:
+            return self.agent_check(settings, guide, only)
         self.ui.say("")
         return cap.check_folder(self.checker, settings.output_dir, guide=guide, instruction=settings.instructions(),
                                 trigger=settings.trigger, only=only)
 
-    def claude_code_write(self, settings, guide, instruction, overwrite, only) -> cap.RunResult:
+    def agent_write(self, settings, guide, instruction, overwrite, only) -> cap.RunResult:
         out = settings.output_dir
         todo, skipped = cap.prepare_folder(settings.images_dir, out, overwrite=overwrite, only=only)
         for image in todo:  # a clean slate, so every caption is written fresh
             (out / f"{image.stem}.txt").unlink(missing_ok=True)
         names = [image.name for image in todo]
         if names:
-            prompt = claude_code.write_prompt(names, guide, instruction, settings.trigger)
-            self.hand_over(prompt, out, settings.model, f"write {len(names)} captions")
+            job = agents.write_job(names, guide, instruction, settings.trigger)
+            self.hand_over(settings.writer, settings.model, job, out, f"write {len(names)} captions")
         written = [name for name in names if (out / f"{Path(name).stem}.txt").exists()]
         missing = [(name, "no caption yet; run again to finish it") for name in names if name not in written]
         result = cap.RunResult(written=written, skipped=skipped, failed=missing)
         result.flagged = cap.flag_captions(out, cap.leave_out_terms(guide))
         return result
 
-    def claude_code_check(self, settings, guide, only) -> cap.CheckResult:
+    def agent_check(self, settings, guide, only) -> cap.CheckResult:
         out = settings.output_dir
         names = sorted(only) if only else [i.name for i in cap.list_images(out) if (out / f"{i.stem}.txt").exists()]
         before = cap.read_captions(out, names)
-        prompt = claude_code.check_prompt(names, guide, settings.instructions(), settings.trigger)
-        self.hand_over(prompt, out, settings.check_model, f"check {len(names)} captions")
+        job = agents.check_job(names, guide, settings.instructions(), settings.trigger)
+        self.hand_over(settings.checker, settings.check_model, job, out, f"check {len(names)} captions")
         after = cap.read_captions(out, names)
         prefix = cap.trigger_prefix(settings.trigger)
 
@@ -207,12 +207,18 @@ class App:
                    if after.get(file) != text}
         return cap.CheckResult(checked=len(names), changed=changed)
 
-    def hand_over(self, prompt: str, folder: Path, model: str, job: str) -> None:
-        self.ui.say(f"\n  Opening Claude Code to {job}, with your Claude plan.")
+    def hand_over(self, kind: str, model: str, job: str, folder: Path, task: str) -> None:
+        """Open the agent with the job, and wait until the user is back."""
+        agent = agents.AGENTS[kind]
+        self.ui.say(f"\n  Opening {agent.name} to {task}, with {agent.account}.")
         self.ui.say(f"  It works in {short(folder)} and writes the caption files there without asking each time.")
-        self.ui.say("  The first time, it asks whether you trust the folder: press the down arrow to pick")
-        self.ui.say('  "Yes, I trust this folder", then Enter. When it says it\'s done, type /exit to come back.\n')
-        self.session(prompt, folder, model)
+        if agent.trust:
+            self.ui.say(f"  The first time, it asks whether you trust the folder: {agent.trust}.")
+        self.ui.say("  When it says it's done, type /exit to come back.\n")
+        try:
+            self.session(kind, job, folder, model)
+        except cap.CaptionError as error:
+            self.ui.say(f"  {error}")
 
     def results(self, settings, name, result, check, guide) -> str:
         checker = doer(settings.checker, settings.check_model)
@@ -234,7 +240,7 @@ class App:
                 choices.append(Choice(f"Redo the {len(result.flagged)} flagged caption(s)", "redo"))
             if settings.checker != "none" and (check is None or check.checked < total):
                 cost = estimate(settings.check_model, "check", total) if settings.checker == "claude" \
-                    else "uses your Claude plan"
+                    else f"uses {agents.AGENTS[settings.checker].account}"
                 choices.append(Choice(f"Check all {total} captions with {checker}   {cost}", "check-all"))
             if settings.base_model == "flux2":
                 choices.append(Choice("Make an AI-Toolkit config for this dataset", "ai-toolkit"))
@@ -248,7 +254,7 @@ class App:
                 for caption_file, (before, after) in check.changed.items():
                     self.ui.say(f"\n  {caption_file}\n    before: {before}\n    after:  {after}")
             elif action == "check-all":
-                if settings.checker != "claude-code" and self.checker is None:
+                if settings.checker not in agents.AGENTS and self.checker is None:
                     try:
                         self.checker = self.open(settings.checker, settings.check_model, "check")
                     except cap.CaptionError as error:
@@ -427,9 +433,9 @@ class App:
     def converter(self, settings: cap.Settings):
         """Who turns a guideline into a guide: the Claude API or the biggest local model.
 
-        Claude Code follows a guideline as it is, so it needs no conversion.
+        An agent such as Claude Code follows a guideline as it is, so it needs no conversion.
         """
-        if settings.writer == "claude-code":
+        if settings.writer in agents.AGENTS:
             return None
         if settings.writer == "claude":
             return cap.open_model("claude", settings.model)
@@ -439,23 +445,24 @@ class App:
     def ask_writer(self, settings: cap.Settings) -> bool:
         """Who writes. Asks again if the Claude API can't be signed in to, so something else can be picked."""
         while True:
-            options = ["local", "claude-code", "claude"]
-            kind = self.ui.select("Who should write the captions?", [
+            choices = [
                 Choice("A model on this computer (Ollama)   free, and the images stay here", "local"),
-                claude_code_choice("opens Claude Code to write them"),
+                *agent_choices("write them"),
                 Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5'))} to "
                        f"{dollars(online.cost_per_100('claude-opus-5-5'))} per 100 images", "claude"),
-                Choice("Gemini or OpenAI", "later", disabled="coming soon"),
-            ], default=settings.writer if settings.writer in options else None)
+                Choice("Codex", "later", disabled="coming soon"),
+            ]
+            kind = self.ui.select("Who should write the captions?", choices,
+                                  default=settings.writer if settings.writer in offered(choices) else None)
             if kind == "local":
                 if not self.ask_local_model(settings):
                     return False
                 settings.writer = "local"
                 return True
-            if kind == "claude-code":
-                current = settings.model if settings.writer == "claude-code" else claude_code.DEFAULT_MODEL
-                settings.writer, settings.model = "claude-code", self.ask_claude_code_model("write", current)
-                if settings.checker == "claude-code":  # it already looks at every image while writing
+            if kind in agents.AGENTS:
+                current = settings.model if settings.writer == kind else ""
+                settings.writer, settings.model = kind, self.ask_agent_model(kind, current)
+                if settings.checker == kind:  # it already looks at every image while writing
                     settings.checker, settings.check_model = "none", ""
                 return True
             current = settings.model if settings.writer == "claude" else online.DEFAULT_CLAUDE
@@ -466,21 +473,21 @@ class App:
 
     def ask_checker(self, settings: cap.Settings) -> None:
         while True:
-            choices = [Choice("Nobody   words the guide leaves out are flagged for free", "none")]
-            if settings.writer != "claude-code":
-                choices.append(claude_code_choice("opens Claude Code to look at every image"))
-            choices += [Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5', 'check'))}"
-                               f" to {dollars(online.cost_per_100('claude-opus-5-5', 'check'))} per 100 images", "claude"),
-                        Choice("Gemini or OpenAI", "later", disabled="coming soon")]
-            offered = [choice.value for choice in choices if not choice.disabled]
+            choices = [
+                Choice("Nobody   words the guide leaves out are flagged for free", "none"),
+                *agent_choices("look at every image", leave_out=settings.writer),  # the writer already did
+                Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5', 'check'))}"
+                       f" to {dollars(online.cost_per_100('claude-opus-5-5', 'check'))} per 100 images", "claude"),
+                Choice("Codex", "later", disabled="coming soon"),
+            ]
             kind = self.ui.select("Who should check the captions?", choices,
-                                  default=settings.checker if settings.checker in offered else "none")
+                                  default=settings.checker if settings.checker in offered(choices) else "none")
             if kind == "none":
                 settings.checker, settings.check_model = "none", ""
                 return
-            if kind == "claude-code":
-                current = settings.check_model if settings.checker == "claude-code" else claude_code.DEFAULT_MODEL
-                settings.checker, settings.check_model = "claude-code", self.ask_claude_code_model("check", current)
+            if kind in agents.AGENTS:
+                current = settings.check_model if settings.checker == kind else ""
+                settings.checker, settings.check_model = kind, self.ask_agent_model(kind, current)
                 return
             model = self.ask_claude_model("check", settings.check_model if settings.checker == "claude"
                                           else online.DEFAULT_CLAUDE)
@@ -488,12 +495,15 @@ class App:
                 settings.checker, settings.check_model = "claude", model
                 return
 
-    def ask_claude_code_model(self, job: str, default: str) -> str:
+    def ask_agent_model(self, kind: str, current: str) -> str:
+        """The agent's model. Agents without a list here use the model chosen in them."""
+        agent = agents.AGENTS[kind]
+        if not agent.models:
+            return ""
         notes = {"opus": "most accurate", "haiku": "fastest, uses the least of your plan"}
-        choices = [Choice(f"{name}   {notes.get(alias, '')}", alias) for alias, name in claude_code.MODELS.items()]
-        task = "write" if job == "write" else "check"
-        return self.ui.select(f"Which Claude model should {task} the captions?", choices,
-                              default=default if default in claude_code.MODELS else claude_code.DEFAULT_MODEL)
+        choices = [Choice(f"{name}   {notes.get(alias, '')}", alias) for alias, name in agent.models.items()]
+        return self.ui.select(f"Which model should {agent.name} use?", choices,
+                              default=current if current in agent.models else agent.default_model)
 
     def ask_claude_model(self, job: str, default: str) -> str:
         notes = {"claude-opus-5-5": "most accurate · ", "claude-haiku-5-5": "fastest · "}
@@ -708,17 +718,26 @@ def describe(settings: cap.Settings) -> str:
 
 def doer(kind: str, model: str) -> str:
     """A short name for who writes or checks."""
-    if kind == "claude-code":
-        return f"Claude Code ({claude_code.model_name(model)})"
+    if kind in agents.AGENTS:
+        name = agents.AGENTS[kind].name
+        return f"{name} ({agents.model_name(kind, model)})" if model else name
     if kind == "claude":
         return online.model_name(model)
     return model
 
 
-def claude_code_choice(what: str) -> Choice:
-    if claude_code.installed():
-        return Choice(f"Claude Code, with your Claude plan   {what}", "claude-code")
-    return Choice("Claude Code, with your Claude plan", "claude-code", disabled="install Claude Code first")
+def agent_choices(what: str, leave_out: str = "") -> list[Choice]:
+    """A choice for each agent that's installed. With none, one choice says what to install."""
+    choices = [Choice(f"{agent.name}, with {agent.account}   opens here to {what}", kind)
+               for kind, agent in agents.AGENTS.items() if kind != leave_out and agents.installed(kind)]
+    if choices or leave_out in agents.AGENTS:
+        return choices
+    names = ", ".join(agent.name for agent in agents.AGENTS.values())
+    return [Choice(f"An AI agent with your plan ({names})", "agent", disabled="install one first")]
+
+
+def offered(choices: list[Choice]) -> list[str]:
+    return [choice.value for choice in choices if not choice.disabled]
 
 
 def dollars(amount: float) -> str:
@@ -732,8 +751,8 @@ def estimate(model: str, job: str, count: int) -> str:
 
 
 def who(kind: str, model: str, job: str, count: int) -> str:
-    if kind == "claude-code":
-        return f"{doer(kind, model)}, with your Claude plan"
+    if kind in agents.AGENTS:
+        return f"{doer(kind, model)}, with {agents.AGENTS[kind].account}"
     if kind == "claude":
         return f"{online.model_name(model)}, Claude API ({estimate(model, job, count)})"
     return f"{model} on this computer"

@@ -11,6 +11,7 @@ import argparse
 import sys
 from pathlib import Path
 
+import agents
 import captioner as cap
 import online
 
@@ -117,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
         instruction = "\n".join(part for part in (settings.instructions(), (args.instruction or "").strip()) if part)
         trigger = settings.trigger if args.trigger is None else args.trigger
         jobs = plan_jobs(args, preset)
+        for kind in (writer_kind, checker_kind):
+            if kind in agents.AGENTS:
+                raise cap.CaptionError(f"{agents.AGENTS[kind].name} works from the app, where you can watch it: "
+                                       "run start.command or python3 app.py.")
         writer = cap.open_model(writer_kind, pick_model(writer_kind, args.model, settings.writer, settings.model))
         checker = None
         if checker_kind != "none":

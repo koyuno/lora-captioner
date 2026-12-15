@@ -116,10 +116,12 @@ def test_saved_claude_settings_switch_back_to_a_local_model(client, claude, imag
     assert client.captions[0].model == cap.DEFAULT_MODEL  # not the saved Claude model
 
 
-def test_claude_code_settings_point_to_the_app(client, images, capsys):
-    cap.save_presets("cc", {"cc": cap.Settings(folder=str(images), writer="claude-code", model="opus")})
-    code, out = run(capsys, "--preset", "cc")
-    assert code == 1 and "Claude Code works from the app" in out
+@pytest.mark.parametrize("writer, checker, name", [("claude-code", "none", "Claude Code"),
+                                                   ("local", "antigravity", "Antigravity CLI")])
+def test_agent_settings_point_to_the_app(client, images, capsys, writer, checker, name):
+    cap.save_presets("a", {"a": cap.Settings(folder=str(images), writer=writer, checker=checker)})
+    code, out = run(capsys, "--preset", "a")
+    assert code == 1 and f"{name} works from the app" in out and not client.captions
 
 
 def test_failures_and_flags_are_reported(monkeypatch, images, capsys):
