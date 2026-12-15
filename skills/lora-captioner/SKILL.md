@@ -8,6 +8,10 @@ license: MIT
 
 Captioning should take no effort from the user. They say where the images are; you do everything else. Ask as little as you can, explain only what they need, and finish by telling them where the captions are.
 
+## When the lora-captioner app opened you
+
+The app can open Claude Code in a captioned folder with a finished job that says "These settings are final". Then skip steps 1 to 3 and the tool: do only the writing or checking it asks for, on the files in the current folder, exactly as written. Don't mention the steps you skipped or how this differs from the usual workflow. End with the short summary it asks for.
+
 ## 1. Ask once, with defaults
 
 Count the images in the folder, then ask everything you still need in one short message. Skip what the user already told you; "go" accepts the defaults:

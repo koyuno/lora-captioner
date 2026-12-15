@@ -116,6 +116,12 @@ def test_saved_claude_settings_switch_back_to_a_local_model(client, claude, imag
     assert client.captions[0].model == cap.DEFAULT_MODEL  # not the saved Claude model
 
 
+def test_claude_code_settings_point_to_the_app(client, images, capsys):
+    cap.save_presets("cc", {"cc": cap.Settings(folder=str(images), writer="claude-code", model="opus")})
+    code, out = run(capsys, "--preset", "cc")
+    assert code == 1 and "Claude Code works from the app" in out
+
+
 def test_failures_and_flags_are_reported(monkeypatch, images, capsys):
     fake = FakeClient(caption=lambda n, m: RuntimeError("boom") if n == 1 else "A painterly tower.")
     monkeypatch.setattr(cap, "connect", lambda: fake)

@@ -112,6 +112,20 @@ def claude(monkeypatch):
     return FakeClaude
 
 
+class FakeSession:
+    """Stands in for claude_code.open_session: `act(prompt, folder)` does what Claude Code would do there."""
+
+    def __init__(self, act=None):
+        self.act = act
+        self.calls = []
+
+    def __call__(self, prompt, folder, model):
+        self.calls.append((prompt, folder, model))
+        if self.act:
+            self.act(prompt, folder)
+        return 0
+
+
 def api_error(cls, status, message="error"):
     """A real anthropic API error, as the SDK raises it."""
     request = httpx2.Request("GET", "https://api.anthropic.com/v1/messages")

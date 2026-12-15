@@ -118,9 +118,9 @@ class Settings:
     learns: str = "style"
     guide: str = DEFAULT_GUIDE
     instruction: str = ""
-    writer: str = "local"     # who writes: local (Ollama) or claude (Claude API)
+    writer: str = "local"     # who writes: local (Ollama), claude-code (Claude plan) or claude (Claude API)
     model: str = DEFAULT_MODEL
-    checker: str = "none"     # who checks: none or claude
+    checker: str = "none"     # who checks: none, claude-code or claude
     check_model: str = ""
     trigger: str = DEFAULT_TRIGGER
 
@@ -398,6 +398,8 @@ def open_model(kind: str, name: str, job: str = "write", ollama_client: ollama.C
         model = ClaudeModel(name, effort="low" if job == "write" else "medium")
         model.check_access()
         return model
+    if kind == "claude-code":
+        raise CaptionError("Claude Code works from the app, where you can watch it: run start.command or python3 app.py.")
     raise CaptionError(f"Unknown kind of model '{kind}'. Use local or claude.")
 
 
@@ -441,6 +443,30 @@ def clean_reply(text: str) -> str:
     return " ".join(text.split())
 
 
+def prepare_folder(
+    images_dir: Path, out_dir: Path, *, overwrite: bool = False, only: set[str] | None = None,
+) -> tuple[list[Path], int]:
+    """Copy the images into out_dir. Return the images that need a caption, and how many already have one."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    todo, skipped = [], 0
+    for image in list_images(images_dir):
+        if only is not None and image.name not in only:
+            continue
+        if not (out_dir / image.name).exists():
+            shutil.copy2(image, out_dir / image.name)
+        if (out_dir / f"{image.stem}.txt").exists() and not overwrite:
+            skipped += 1
+        else:
+            todo.append(image)
+    return todo, skipped
+
+
+def read_captions(out_dir: Path, images: list[str]) -> dict[str, str]:
+    """The current caption of each image that has one, by caption file name."""
+    files = [out_dir / f"{Path(name).stem}.txt" for name in images]
+    return {file.name: file.read_text(encoding="utf-8").strip() for file in files if file.exists()}
+
+
 def caption_folder(
     writer: Model, images_dir: Path, out_dir: Path, *, guide: str, instruction: str = "",
     trigger: str = DEFAULT_TRIGGER, overwrite: bool = False, only: set[str] | None = None, progress: bool = True,
@@ -448,18 +474,8 @@ def caption_folder(
     """Copy each image to out_dir and write its caption next to it. `only` limits the run to those image names."""
     system_prompt = build_system_prompt(guide, instruction)
     prefix = trigger_prefix(trigger)
-    out_dir.mkdir(parents=True, exist_ok=True)
     result = RunResult()
-    todo = []
-    for image in list_images(images_dir):
-        if only is not None and image.name not in only:
-            continue
-        if not (out_dir / image.name).exists():
-            shutil.copy2(image, out_dir / image.name)
-        if (out_dir / f"{image.stem}.txt").exists() and not overwrite:
-            result.skipped += 1
-        else:
-            todo.append(image)
+    todo, result.skipped = prepare_folder(images_dir, out_dir, overwrite=overwrite, only=only)
     work = lambda image: writer.ask(system_prompt, USER_PROMPT, image)  # noqa: E731
     for image, answer in run_each(todo, work, writer.workers, "Captioning", progress):
         if isinstance(answer, Exception):  # the next run retries this image

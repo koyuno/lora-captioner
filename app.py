@@ -19,6 +19,7 @@ from questionary import Choice
 from tqdm import tqdm
 
 import captioner as cap
+import claude_code
 import online
 
 OLLAMA_DOWNLOAD = "https://ollama.com/download"
@@ -56,10 +57,12 @@ class UI:
 
 
 class App:
-    def __init__(self, ui: UI, connect=cap.connect):
+    def __init__(self, ui: UI, connect=cap.connect, session=claude_code.open_session):
         self.ui = ui
         self.connect = connect
+        self.session = session  # opens Claude Code; tests swap in a fake
         self.client = None
+        self.writer = self.checker = None
         self.pending_guideline: Path | None = None
 
     # --- Screens -------------------------------------------------------------
@@ -140,38 +143,86 @@ class App:
     def run_and_show(self, settings: cap.Settings, name: str, overwrite: bool, caption: bool) -> str:
         try:
             guide = cap.load_guide(settings.guide)
-            writer = self.open(settings.writer, settings.model, "write")
-            checker = self.open(settings.checker, settings.check_model, "check") if settings.checker != "none" else None
+            if settings.writer != "claude-code":
+                self.writer = self.open(settings.writer, settings.model, "write")
+            if settings.checker not in ("none", "claude-code"):
+                self.checker = self.open(settings.checker, settings.check_model, "check")
         except cap.CaptionError as error:
             self.ui.say(f"  {error}")
             return "stop"
         check = None
         if caption:
-            self.ui.say("")
-            result = cap.caption_folder(
-                writer, settings.images_dir, settings.output_dir, guide=guide,
-                instruction=settings.instructions(), trigger=settings.trigger, overwrite=overwrite,
-            )
-            if checker and result.written:
-                check = self.check(checker, settings, guide, set(result.written))
+            result = self.write(settings, guide, overwrite=overwrite)
+            if settings.checker != "none" and result.written:
+                check = self.check(settings, guide, set(result.written))
                 result.flagged = cap.flag_captions(settings.output_dir, cap.leave_out_terms(guide))
         else:
             result = cap.RunResult(flagged=cap.flag_captions(settings.output_dir, cap.leave_out_terms(guide)))
-        return self.results(settings, name, result, check, guide, writer, checker)
+        return self.results(settings, name, result, check, guide)
 
-    def check(self, checker, settings: cap.Settings, guide: str, only: set[str] | None) -> cap.CheckResult:
+    def write(self, settings: cap.Settings, guide: str, overwrite: bool = False, only: set[str] | None = None,
+              extra: str = "") -> cap.RunResult:
+        instruction = "\n".join(part for part in (settings.instructions(), extra) if part)
+        if settings.writer == "claude-code":
+            return self.claude_code_write(settings, guide, instruction, overwrite, only)
         self.ui.say("")
-        return cap.check_folder(checker, settings.output_dir, guide=guide, instruction=settings.instructions(),
+        return cap.caption_folder(self.writer, settings.images_dir, settings.output_dir, guide=guide,
+                                  instruction=instruction, trigger=settings.trigger, overwrite=overwrite, only=only)
+
+    def check(self, settings: cap.Settings, guide: str, only: set[str] | None) -> cap.CheckResult:
+        if settings.checker == "claude-code":
+            return self.claude_code_check(settings, guide, only)
+        self.ui.say("")
+        return cap.check_folder(self.checker, settings.output_dir, guide=guide, instruction=settings.instructions(),
                                 trigger=settings.trigger, only=only)
 
-    def results(self, settings, name, result, check, guide, writer, checker) -> str:
+    def claude_code_write(self, settings, guide, instruction, overwrite, only) -> cap.RunResult:
+        out = settings.output_dir
+        todo, skipped = cap.prepare_folder(settings.images_dir, out, overwrite=overwrite, only=only)
+        for image in todo:  # a clean slate, so every caption is written fresh
+            (out / f"{image.stem}.txt").unlink(missing_ok=True)
+        names = [image.name for image in todo]
+        if names:
+            prompt = claude_code.write_prompt(names, guide, instruction, settings.trigger)
+            self.hand_over(prompt, out, settings.model, f"write {len(names)} captions")
+        written = [name for name in names if (out / f"{Path(name).stem}.txt").exists()]
+        missing = [(name, "no caption yet; run again to finish it") for name in names if name not in written]
+        result = cap.RunResult(written=written, skipped=skipped, failed=missing)
+        result.flagged = cap.flag_captions(out, cap.leave_out_terms(guide))
+        return result
+
+    def claude_code_check(self, settings, guide, only) -> cap.CheckResult:
+        out = settings.output_dir
+        names = sorted(only) if only else [i.name for i in cap.list_images(out) if (out / f"{i.stem}.txt").exists()]
+        before = cap.read_captions(out, names)
+        prompt = claude_code.check_prompt(names, guide, settings.instructions(), settings.trigger)
+        self.hand_over(prompt, out, settings.check_model, f"check {len(names)} captions")
+        after = cap.read_captions(out, names)
+        prefix = cap.trigger_prefix(settings.trigger)
+
+        def bare(text: str) -> str:
+            return text[len(prefix):] if prefix and text.startswith(prefix) else text
+
+        changed = {file: (bare(text), bare(after.get(file, ""))) for file, text in before.items()
+                   if after.get(file) != text}
+        return cap.CheckResult(checked=len(names), changed=changed)
+
+    def hand_over(self, prompt: str, folder: Path, model: str, job: str) -> None:
+        self.ui.say(f"\n  Opening Claude Code to {job}, with your Claude plan.")
+        self.ui.say(f"  It works in {short(folder)} and writes the caption files there without asking each time.")
+        self.ui.say("  The first time, it asks whether you trust the folder: press the down arrow to pick")
+        self.ui.say('  "Yes, I trust this folder", then Enter. When it says it\'s done, type /exit to come back.\n')
+        self.session(prompt, folder, model)
+
+    def results(self, settings, name, result, check, guide) -> str:
+        checker = doer(settings.checker, settings.check_model)
         while True:
             total = len(list(settings.output_dir.glob("*.txt")))
             self.ui.say(f"\n  Done: {total} captions in {short(settings.output_dir)}")
             for image, error in result.failed + (check.failed if check else []):
                 self.ui.say(f"    {image}: {error}")
             if check:
-                self.ui.say(f"  {checker.label} checked {check.checked} caption(s) and fixed {len(check.changed)}.")
+                self.ui.say(f"  {checker} checked {check.checked} caption(s) and fixed {len(check.changed)}.")
             if result.flagged:
                 self.ui.say(f"  {len(result.flagged)} caption(s) use words the guide says to leave out:")
                 for caption_file, words in list(result.flagged.items())[:10]:
@@ -181,9 +232,10 @@ class App:
                 choices.append(Choice(f"Show what the check changed ({len(check.changed)})", "changes"))
             if result.flagged:
                 choices.append(Choice(f"Redo the {len(result.flagged)} flagged caption(s)", "redo"))
-            if checker and (check is None or check.checked < total):
-                cost = estimate(settings.check_model, "check", total) if settings.checker == "claude" else "free"
-                choices.append(Choice(f"Check all {total} captions with {checker.label}   {cost}", "check-all"))
+            if settings.checker != "none" and (check is None or check.checked < total):
+                cost = estimate(settings.check_model, "check", total) if settings.checker == "claude" \
+                    else "uses your Claude plan"
+                choices.append(Choice(f"Check all {total} captions with {checker}   {cost}", "check-all"))
             if settings.base_model == "flux2":
                 choices.append(Choice("Make an AI-Toolkit config for this dataset", "ai-toolkit"))
             choices.append(Choice("Done", "done"))
@@ -196,18 +248,20 @@ class App:
                 for caption_file, (before, after) in check.changed.items():
                     self.ui.say(f"\n  {caption_file}\n    before: {before}\n    after:  {after}")
             elif action == "check-all":
-                check = self.check(checker, settings, guide, None)
+                if settings.checker != "claude-code" and self.checker is None:
+                    try:
+                        self.checker = self.open(settings.checker, settings.check_model, "check")
+                    except cap.CaptionError as error:
+                        self.ui.say(f"  {error}")
+                        continue
+                check = self.check(settings, guide, None)
                 result.flagged = cap.flag_captions(settings.output_dir, cap.leave_out_terms(guide))
             elif action == "redo":
                 words = sorted({word for found in result.flagged.values() for word in found})
                 only = {image.name for image in cap.list_images(settings.images_dir)
                         if f"{image.stem}.txt" in result.flagged}
-                extra = f"Never use these words: {', '.join(words)}."
-                result = cap.caption_folder(
-                    writer, settings.images_dir, settings.output_dir, guide=guide,
-                    instruction="\n".join(p for p in (settings.instructions(), extra) if p),
-                    trigger=settings.trigger, overwrite=True, only=only,
-                )
+                result = self.write(settings, guide, overwrite=True, only=only,
+                                    extra=f"Never use these words: {', '.join(words)}.")
             elif action == "ai-toolkit":
                 trigger_word = settings.trigger
                 if not trigger_word or trigger_word == cap.DEFAULT_TRIGGER:
@@ -371,25 +425,38 @@ class App:
         self.ui.say(f"  Using {path.name} as it is (saved as {settings.guide}).")
 
     def converter(self, settings: cap.Settings):
-        """Who turns a guideline into a guide: Claude when it writes the captions, else the biggest local model."""
+        """Who turns a guideline into a guide: the Claude API or the biggest local model.
+
+        Claude Code follows a guideline as it is, so it needs no conversion.
+        """
+        if settings.writer == "claude-code":
+            return None
         if settings.writer == "claude":
             return cap.open_model("claude", settings.model)
         models = cap.vision_models(self.client) if self.ensure_ollama() else []
         return cap.open_model("local", models[0][0], ollama_client=self.client) if models else None
 
     def ask_writer(self, settings: cap.Settings) -> bool:
-        """Local model or Claude. Asks again if Claude can't be signed in to, so a local model can be picked."""
+        """Who writes. Asks again if the Claude API can't be signed in to, so something else can be picked."""
         while True:
+            options = ["local", "claude-code", "claude"]
             kind = self.ui.select("Who should write the captions?", [
                 Choice("A model on this computer (Ollama)   free, and the images stay here", "local"),
-                Choice(f"Claude, online   about {dollars(online.cost_per_100('claude-haiku-5-5'))} to "
+                claude_code_choice("opens Claude Code to write them"),
+                Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5'))} to "
                        f"{dollars(online.cost_per_100('claude-opus-5-5'))} per 100 images", "claude"),
                 Choice("Gemini or OpenAI", "later", disabled="coming soon"),
-            ], default=settings.writer if settings.writer in ("local", "claude") else None)
+            ], default=settings.writer if settings.writer in options else None)
             if kind == "local":
                 if not self.ask_local_model(settings):
                     return False
                 settings.writer = "local"
+                return True
+            if kind == "claude-code":
+                current = settings.model if settings.writer == "claude-code" else claude_code.DEFAULT_MODEL
+                settings.writer, settings.model = "claude-code", self.ask_claude_code_model("write", current)
+                if settings.checker == "claude-code":  # it already looks at every image while writing
+                    settings.checker, settings.check_model = "none", ""
                 return True
             current = settings.model if settings.writer == "claude" else online.DEFAULT_CLAUDE
             model = self.ask_claude_model("write", current)
@@ -399,18 +466,34 @@ class App:
 
     def ask_checker(self, settings: cap.Settings) -> None:
         while True:
-            kind = self.ui.select("Who should check the captions?", [
-                Choice("Nobody   words the guide leaves out are flagged for free", "none"),
-                Choice("Claude, online   looks at every image again and fixes mistakes", "claude"),
-                Choice("Gemini or OpenAI", "later", disabled="coming soon"),
-            ], default=settings.checker if settings.checker in ("none", "claude") else "none")
+            choices = [Choice("Nobody   words the guide leaves out are flagged for free", "none")]
+            if settings.writer != "claude-code":
+                choices.append(claude_code_choice("opens Claude Code to look at every image"))
+            choices += [Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5', 'check'))}"
+                               f" to {dollars(online.cost_per_100('claude-opus-5-5', 'check'))} per 100 images", "claude"),
+                        Choice("Gemini or OpenAI", "later", disabled="coming soon")]
+            offered = [choice.value for choice in choices if not choice.disabled]
+            kind = self.ui.select("Who should check the captions?", choices,
+                                  default=settings.checker if settings.checker in offered else "none")
             if kind == "none":
                 settings.checker, settings.check_model = "none", ""
                 return
-            model = self.ask_claude_model("check", settings.check_model or online.DEFAULT_CLAUDE)
+            if kind == "claude-code":
+                current = settings.check_model if settings.checker == "claude-code" else claude_code.DEFAULT_MODEL
+                settings.checker, settings.check_model = "claude-code", self.ask_claude_code_model("check", current)
+                return
+            model = self.ask_claude_model("check", settings.check_model if settings.checker == "claude"
+                                          else online.DEFAULT_CLAUDE)
             if self.ensure_claude(model):
                 settings.checker, settings.check_model = "claude", model
                 return
+
+    def ask_claude_code_model(self, job: str, default: str) -> str:
+        notes = {"opus": "most accurate", "haiku": "fastest, uses the least of your plan"}
+        choices = [Choice(f"{name}   {notes.get(alias, '')}", alias) for alias, name in claude_code.MODELS.items()]
+        task = "write" if job == "write" else "check"
+        return self.ui.select(f"Which Claude model should {task} the captions?", choices,
+                              default=default if default in claude_code.MODELS else claude_code.DEFAULT_MODEL)
 
     def ask_claude_model(self, job: str, default: str) -> str:
         notes = {"claude-opus-5-5": "most accurate · ", "claude-haiku-5-5": "fastest · "}
@@ -619,8 +702,23 @@ def label(table: dict, key: str) -> str:
 
 
 def describe(settings: cap.Settings) -> str:
-    writer = online.model_name(settings.model) if settings.writer == "claude" else settings.model
-    return f"{label(cap.BASE_MODELS, settings.base_model).split(' (')[0]} · {settings.learns} · {writer}"
+    return (f"{label(cap.BASE_MODELS, settings.base_model).split(' (')[0]} · {settings.learns} · "
+            f"{doer(settings.writer, settings.model)}")
+
+
+def doer(kind: str, model: str) -> str:
+    """A short name for who writes or checks."""
+    if kind == "claude-code":
+        return f"Claude Code ({claude_code.model_name(model)})"
+    if kind == "claude":
+        return online.model_name(model)
+    return model
+
+
+def claude_code_choice(what: str) -> Choice:
+    if claude_code.installed():
+        return Choice(f"Claude Code, with your Claude plan   {what}", "claude-code")
+    return Choice("Claude Code, with your Claude plan", "claude-code", disabled="install Claude Code first")
 
 
 def dollars(amount: float) -> str:
@@ -634,8 +732,10 @@ def estimate(model: str, job: str, count: int) -> str:
 
 
 def who(kind: str, model: str, job: str, count: int) -> str:
+    if kind == "claude-code":
+        return f"{doer(kind, model)}, with your Claude plan"
     if kind == "claude":
-        return f"{online.model_name(model)}, online ({estimate(model, job, count)})"
+        return f"{online.model_name(model)}, Claude API ({estimate(model, job, count)})"
     return f"{model} on this computer"
 
 

@@ -7,16 +7,17 @@ import yaml
 
 import app as app_module
 import captioner as cap
+import claude_code
 import online
 from app import BACK, App, clean_path
-from conftest import DEFAULT, GOOD, FakeClient, ScriptedUI
+from conftest import DEFAULT, GOOD, FakeClient, FakeSession, ScriptedUI
 
 HAIKU = "claude-haiku-5-5"
 
 
-def start(client, *answers):
+def start(client, *answers, session=None):
     ui = ScriptedUI(*answers)
-    App(ui, connect=lambda: client).run()
+    App(ui, connect=lambda: client, session=session or FakeSession()).run()
     ui.done()
     return ui
 
@@ -31,7 +32,15 @@ def first_run(images, *, base=DEFAULT, learns=DEFAULT, guide="builtin", writer=(
 def no_side_effects(monkeypatch):
     opened = []
     monkeypatch.setattr(app_module, "open_folder", opened.append)
+    monkeypatch.setattr(claude_code, "installed", lambda: True)
     return opened
+
+
+def caption_missing(prompt, folder, text=f"[trigger], {GOOD}"):
+    """What Claude Code does when asked to write: a caption for every image that has none."""
+    for image in cap.list_images(folder):
+        if not (folder / f"{image.stem}.txt").exists():
+            (folder / f"{image.stem}.txt").write_text(text)
 
 
 def test_first_run_with_defaults(images):
@@ -166,7 +175,7 @@ def test_claude_writes_and_claude_checks(images, claude):
     assert len(writes) == 3 and len(checks) == 3
     assert "Claude Haiku 5.5 checked 3 caption(s) and fixed 1." in ui.said
     assert "before: Wide Shot of a tower, fix me." in ui.said
-    assert "Written by   Claude Haiku 5.5, online (under $0.01)" in ui.said
+    assert "Written by   Claude Haiku 5.5, Claude API (under $0.01)" in ui.said
     saved = cap.load_presets()[1]["odysseus"]
     assert (saved.writer, saved.model, saved.checker, saved.check_model) == ("claude", HAIKU, "claude", HAIKU)
     assert sum(1 for f in (images.parent / "odysseus_captioned").glob("*.txt")
@@ -201,6 +210,62 @@ def test_checking_captions_that_already_exist(images, claude):
     assert len(claude.calls_by(HAIKU, "medium")) == 3
     assert "Claude Haiku 5.5 checked 3 caption(s) and fixed 0." in ui.said
     assert any("Check all 3 captions with Claude Haiku 5.5" in str(t) for t in ui.offered["What next?"])
+
+
+def test_claude_code_writes_with_your_plan(images):
+    session = FakeSession(caption_missing)
+    ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku")), session=session)
+    prompt, folder, model = session.calls[0]
+    assert folder == images.parent / "odysseus_captioned" and model == "haiku"
+    assert "lora-captioner skill" in prompt and "Caption these 3 images" in prompt and "a.png, b.jpg, c.webp" in prompt
+    assert 'starting with "[trigger], "' in prompt and "# FLUX.2 style captions" in prompt  # the guide is in the job
+    assert "Opening Claude Code to write 3 captions, with your Claude plan." in ui.said and "/exit" in ui.said
+    assert "Done: 3 captions" in ui.said and "Written by   Claude Code (Claude Haiku), with your Claude plan" in ui.said
+    saved = cap.load_presets()[1]["odysseus"]
+    assert (saved.writer, saved.model) == ("claude-code", "haiku")
+    # It doesn't offer Claude Code as the checker too: it already looked at every image.
+    assert not any("look at every image" in str(t) for t in ui.offered["Who should check the captions?"])
+
+
+def test_unfinished_claude_code_work_is_reported_and_continued_later(images):
+    def caption_one(prompt, folder):
+        (folder / "a.txt").write_text(f"[trigger], {GOOD}")
+    session = FakeSession(caption_one)
+    ui = start(FakeClient(), *first_run(images, writer=("claude-code", DEFAULT)), session=session)
+    assert "b.jpg: no caption yet; run again to finish it" in ui.said
+    session.act = caption_missing
+    start(FakeClient(), "again", DEFAULT, "start", "done", session=session)
+    second_prompt = session.calls[1][0]
+    assert "Caption these 2 images" in second_prompt and "a.png" not in second_prompt
+
+
+def test_claude_code_checks_captions_from_a_local_model(images):
+    def fix_b(prompt, folder):
+        (folder / "b.txt").write_text("[trigger], A tower with a crow on top.")
+    session = FakeSession(fix_b)
+    client = FakeClient()
+    ui = start(client, *first_run(images, checker=("claude-code", DEFAULT), end=("changes", "done")), session=session)
+    prompt, folder, model = session.calls[0]
+    assert len(client.captions) == 3 and model == "opus"  # the local model wrote, Claude Code (Opus) checked
+    assert "Check these 3 images" in prompt and 'keep "[trigger], " at the start' in prompt
+    assert "Claude Code (Claude Opus) checked 3 caption(s) and fixed 1." in ui.said
+    assert "after:  A tower with a crow on top." in ui.said
+
+
+def test_flagged_captions_are_redone_by_claude_code(images):
+    def write(prompt, folder):
+        caption_missing(prompt, folder, "[trigger], A painterly tower." if len(session.calls) == 1 else f"[trigger], {GOOD}")
+    session = FakeSession(write)
+    start(FakeClient(), *first_run(images, writer=("claude-code", DEFAULT), end=("redo", "done")), session=session)
+    redo_prompt = session.calls[1][0]
+    assert "Never use these words: painterly." in redo_prompt and "Caption these 3 images" in redo_prompt
+    assert (images.parent / "odysseus_captioned" / "a.txt").read_text() == f"[trigger], {GOOD}"
+
+
+def test_claude_code_must_be_installed(images, monkeypatch):
+    monkeypatch.setattr(claude_code, "installed", lambda: False)
+    with pytest.raises(AssertionError, match="isn't offered"):
+        start(FakeClient(), str(images), DEFAULT, DEFAULT, "builtin", "claude-code")
 
 
 def test_change_something_before_starting(images):
