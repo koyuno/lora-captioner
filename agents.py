@@ -1,4 +1,4 @@
-"""The AI agent the user already has, with their own plan: Claude Code, Gemini CLI or Antigravity CLI.
+"""The AI agent the user already has, with their own plan: Claude Code or Antigravity CLI.
 
 The app writes the job to a file in the captions folder, then opens the agent in this terminal,
 in that folder, and asks it to do the job. The user watches it work and types /exit to come back.
@@ -17,8 +17,7 @@ import json
 import shutil
 import signal
 import subprocess
-import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from captioner import CaptionError, trigger_prefix
@@ -26,9 +25,8 @@ from captioner import CaptionError, trigger_prefix
 JOB_FILE = "lora-captioner-job.md"  # in the captions folder while the agent works
 REQUEST = f"Do the captioning job in {JOB_FILE} in this folder. Its settings are final, so don't ask about them."
 GROUP_SIZE = 10  # images per subagent in big folders, so the agent's own context stays small
-# Gemini CLI takes its rules from policy files: this one removes its shell tool for the session.
-GEMINI_NO_SHELL = '[[rule]]\ntoolName = "run_shell_command"\ndecision = "deny"\npriority = 900\n'
-ANTIGRAVITY_NO_COMMANDS = json.dumps({"permissions": {"deny": ["command(*)"]}})
+EXIT_LINE = "Type /exit to go back to lora-captioner."
+ANTIGRAVITY_NO_COMMANDS = json.dumps({"permissions": {"deny": ["command(*)"]}})  # for this session only
 
 
 @dataclass(frozen=True)
@@ -36,17 +34,28 @@ class Agent:
     name: str
     program: str
     account: str  # what it runs on
-    trust: str  # what to press when it asks whether you trust the folder; empty when it doesn't ask
-    models: dict[str, str] = field(default_factory=dict)  # none: it uses the model chosen in the agent
-    default_model: str = ""
+    trust: str  # what to press when it asks whether you trust the folder
+    models: dict[str, tuple[str, str]]  # the name the agent knows a model by: (its name here, a note)
+    default_model: str
 
 
 AGENTS = {
-    "claude-code": Agent("Claude Code", "claude", "your Claude plan",
-                         'press the down arrow to pick "Yes, I trust this folder", then Enter',
-                         {"opus": "Claude Opus", "sonnet": "Claude Sonnet", "haiku": "Claude Haiku"}, "opus"),
-    "gemini-cli": Agent("Gemini CLI", "gemini", "your Google account", ""),
-    "antigravity": Agent("Antigravity CLI", "agy", "your Google account", 'press Enter for "Yes, I trust this folder"'),
+    "claude-code": Agent(
+        "Claude Code", "claude", "your Claude plan",
+        'press the down arrow to pick "Yes, I trust this folder", then Enter',
+        {"opus": ("Claude Opus", "most accurate"),
+         "sonnet": ("Claude Sonnet", ""),
+         "haiku": ("Claude Haiku", "fastest, uses the least of your plan")},
+        "opus",
+    ),
+    # Antigravity's own names for these models, at its default (medium) thinking level: see `agy models`.
+    "antigravity": Agent(
+        "Antigravity CLI", "agy", "your Google account", 'press Enter for "Yes, I trust this folder"',
+        {"gemini-4-neon-medium": ("Gemini 4 Neon", "most accurate, paid Google AI plans"),
+         "gemini-4-carbon-medium": ("Gemini 4 Carbon", "paid Google AI plans"),
+         "gemini-4-hydrogen-medium": ("Gemini 4 Hydrogen", "fastest, uses the least of your plan, every plan")},
+        "gemini-4-hydrogen-medium",
+    ),
 }
 
 
@@ -55,7 +64,7 @@ def installed(kind: str) -> bool:
 
 
 def model_name(kind: str, model: str) -> str:
-    return AGENTS[kind].models.get(model, model)
+    return AGENTS[kind].models.get(model, (model, ""))[0]
 
 
 def _rules(guide: str, instruction: str) -> str:
@@ -86,7 +95,7 @@ def write_job(images: list[str], guide: str, instruction: str, trigger: str) -> 
         "Use your file tools to look at the images and write the files; terminal commands are turned off."
         f"{_split_note(len(images))}\n\n"
         f"{_rules(guide, instruction)}\n\n"
-        "When every image has its caption, say how many you wrote. I'll then type /exit to go back to lora-captioner.\n"
+        f"When every image has its caption, say how many you wrote, then end with this line: {EXIT_LINE}\n"
     )
 
 
@@ -104,21 +113,16 @@ def check_job(images: list[str], guide: str, instruction: str, trigger: str) -> 
         f"{_split_note(len(images))}\n\n"
         "The captions were written to follow this guide (the extra instructions win where they disagree):\n\n"
         f"{_rules(guide, instruction)}\n\n"
-        "When you're done, list the captions you changed. I'll then type /exit to go back to lora-captioner.\n"
+        f"When you're done, list the captions you changed, then end with this line: {EXIT_LINE}\n"
     )
 
 
-def command(kind: str, model: str, scratch: Path) -> list[str]:
-    """The command that opens the agent with the request typed in. `scratch` holds files it reads at start."""
+def command(kind: str, model: str) -> list[str]:
+    """The command that opens the agent with the request typed in."""
     agent = AGENTS[kind]
     line = [shutil.which(agent.program) or agent.program]
     if kind == "claude-code":
         line += ["--disallowedTools", "Bash", "--permission-mode", "acceptEdits"]
-    elif kind == "gemini-cli":
-        policy = scratch / "no-shell.toml"
-        policy.write_text(GEMINI_NO_SHELL, encoding="utf-8")
-        # It works only in the captions folder the app made, so that folder is trusted for this session.
-        line += ["--skip-trust", "--approval-mode", "auto_edit", "--policy", str(policy)]
     else:
         line += ["--mode", "accept-edits", "--settings", ANTIGRAVITY_NO_COMMANDS]
     if model:
@@ -131,22 +135,21 @@ def open_session(kind: str, job: str, folder: Path, model: str = "") -> int:
     job_file = folder / JOB_FILE
     job_file.write_text(job, encoding="utf-8")
     try:
-        with tempfile.TemporaryDirectory() as scratch:
-            try:
-                process = subprocess.Popen(command(kind, model, Path(scratch)), cwd=folder)
-            except OSError as error:
-                raise CaptionError(f"{AGENTS[kind].name} didn't open: {error}") from error
-            # While the agent runs, Ctrl+C is for the agent (to stop what it's doing), not for the app.
-            # If the terminal is closed, stop too, but tidy up first.
-            handlers = {signal.SIGINT: signal.SIG_IGN}
-            if hasattr(signal, "SIGHUP"):  # not on Windows
-                handlers[signal.SIGHUP] = _closed
-            previous = {number: signal.signal(number, handler) for number, handler in handlers.items()}
-            try:
-                return process.wait()
-            finally:
-                for number, handler in previous.items():
-                    signal.signal(number, handler)
+        try:
+            process = subprocess.Popen(command(kind, model), cwd=folder)
+        except OSError as error:
+            raise CaptionError(f"{AGENTS[kind].name} didn't open: {error}") from error
+        # While the agent runs, Ctrl+C is for the agent (to stop what it's doing), not for the app.
+        # If the terminal is closed, stop too, but tidy up first.
+        handlers = {signal.SIGINT: signal.SIG_IGN}
+        if hasattr(signal, "SIGHUP"):  # not on Windows
+            handlers[signal.SIGHUP] = _closed
+        previous = {number: signal.signal(number, handler) for number, handler in handlers.items()}
+        try:
+            return process.wait()
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
     finally:
         job_file.unlink(missing_ok=True)
 

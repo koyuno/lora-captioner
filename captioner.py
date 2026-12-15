@@ -118,8 +118,8 @@ class Settings:
     learns: str = "style"
     guide: str = DEFAULT_GUIDE
     instruction: str = ""
-    writer: str = "local"     # local (Ollama), an agent (claude-code, gemini-cli, antigravity) or claude (API)
-    model: str = DEFAULT_MODEL  # empty: the agent uses the model chosen in it
+    writer: str = "local"     # local (Ollama), an agent (claude-code, antigravity) or claude (the API)
+    model: str = DEFAULT_MODEL
     checker: str = "none"     # none, an agent or claude
     check_model: str = ""
     trigger: str = DEFAULT_TRIGGER

@@ -93,17 +93,29 @@ class App:
                 return
 
     def new_settings(self, presets: dict[str, cap.Settings]) -> str:
+        """The questions, one after another. Back goes to the previous one."""
         settings = cap.Settings(model="")  # no model yet, so the biggest installed one is suggested
-        settings.folder = str(self.ask_folder())
-        settings.base_model = self.ask_base_model(settings.base_model)
-        settings.learns = self.ask_learns(settings.learns)
-        self.ask_guide(settings)
-        if not self.ask_writer(settings):
-            return "stop"
-        self.ask_checker(settings)
-        self.finish_guide(settings)
-        settings.trigger = self.ask_trigger(settings)
-        return self.review_and_run(settings, None, presets)
+        questions = [
+            lambda: self.ask_folder(settings, can_go_back=bool(presets)),
+            lambda: self.ask_base_model(settings),
+            lambda: self.ask_learns(settings),
+            lambda: self.ask_guide(settings),
+            lambda: self.ask_writer(settings),
+            lambda: self.ask_checker(settings),
+            lambda: self.ask_trigger(settings),
+        ]
+        step = 0
+        while True:
+            if step < len(questions):
+                step += -1 if questions[step]() == BACK else 1
+                if step < 0:
+                    return "back"
+                continue
+            self.finish_guide(settings)
+            outcome = self.review_and_run(settings, None, presets)
+            if outcome != "back":
+                return outcome
+            step = len(questions) - 1  # Back from the summary: the last question again
 
     def repeat(self, name: str, presets: dict[str, cap.Settings]) -> str:
         settings = presets[name]
@@ -111,10 +123,12 @@ class App:
         if images:
             new = len(images) - cap.count_done(images, settings.output_dir)
             if not self.ui.confirm(f"Same folder?  {short(settings.images_dir)} · {len(images)} images, {new} new"):
-                settings.folder = str(self.ask_folder())
+                if self.ask_folder(settings, can_go_back=True) == BACK:
+                    return "back"
         else:
             self.ui.say(f"  The saved folder {short(settings.images_dir)} isn't there any more, or has no images.")
-            settings.folder = str(self.ask_folder())
+            if self.ask_folder(settings, can_go_back=True) == BACK:
+                return "back"
         return self.review_and_run(settings, name, presets)
 
     def review_and_run(self, settings: cap.Settings, name: str | None, presets: dict[str, cap.Settings]) -> str:
@@ -129,7 +143,7 @@ class App:
                            Choice(f"Redo all {len(images)}", "redo-all")]
             else:
                 choices = [Choice("Show the results", "results"), Choice(f"Redo all {len(images)}", "redo-all")]
-            choices += [Choice("Change something", "change"), Choice("Back", BACK)]
+            choices += [Choice("Change something", "change"), back()]
             action = self.ui.select("Start?", choices)
             if action == BACK:
                 return "back"
@@ -283,11 +297,11 @@ class App:
 
     def saved_settings(self, presets: dict[str, cap.Settings]) -> str | None:
         choices = [Choice(f"{name}   {describe(settings)}", name) for name, settings in presets.items()]
-        name = self.ui.select("Which saved settings?", choices + [Choice("Back", BACK)])
+        name = self.ui.select("Which saved settings?", [*choices, back()])
         if name == BACK:
             return None
         action = self.ui.select(f'"{name}"', [Choice("Caption with these settings", "use"), Choice("Rename", "rename"),
-                                             Choice("Delete", "delete"), Choice("Back", BACK)])
+                                             Choice("Delete", "delete"), back()])
         last, _ = cap.load_presets()
         if action == "use":
             return name
@@ -325,59 +339,65 @@ class App:
         self.ui.say("\n".join(lines) + "\n")
 
     def change_something(self, settings: cap.Settings) -> None:
-        choice = self.ui.select("What do you want to change?", [
-            Choice("Folder", "folder"), Choice("Model you're training on", "base"),
-            Choice("What the LoRA learns", "learns"), Choice("Caption guide", "guide"),
-            Choice("Who writes the captions", "writer"), Choice("Who checks the captions", "checker"),
-            Choice("Trigger word", "trigger"), Choice("Nothing, go back", BACK),
-        ])
-        if choice == "folder":
-            settings.folder = str(self.ask_folder())
-        elif choice == "base":
-            was_default = settings.guide == cap.BASE_MODELS.get(settings.base_model, ("", ""))[1]
-            settings.base_model = self.ask_base_model(settings.base_model)
-            if was_default:  # follow the new model's guide unless the user picked another one
-                settings.guide = cap.BASE_MODELS[settings.base_model][1]
-        elif choice == "learns":
-            settings.learns = self.ask_learns(settings.learns)
-        elif choice == "guide":
-            self.ask_guide(settings)
+        questions = {
+            "folder": ("Folder", lambda: self.ask_folder(settings, can_go_back=True)),
+            "base": ("Model you're training on", lambda: self.ask_base_model(settings)),
+            "learns": ("What the LoRA learns", lambda: self.ask_learns(settings)),
+            "guide": ("Caption guide", lambda: self.ask_guide(settings)),
+            "writer": ("Who writes the captions", lambda: self.ask_writer(settings)),
+            "checker": ("Who checks the captions", lambda: self.ask_checker(settings)),
+            "trigger": ("Trigger word", lambda: self.ask_trigger(settings)),
+        }
+        choices = [Choice(title, key) for key, (title, _) in questions.items()]
+        choice = self.ui.select("What do you want to change?", [*choices, back()])
+        if choice == BACK:
+            return
+        answer = questions[choice][1]()
+        if choice == "guide" and answer != BACK:
             self.finish_guide(settings)
-        elif choice == "writer":
-            self.ask_writer(settings)
-        elif choice == "checker":
-            self.ask_checker(settings)
-        elif choice == "trigger":
-            settings.trigger = self.ask_trigger(settings)
 
     # --- Questions -------------------------------------------------------------
 
-    def ask_folder(self) -> Path:
+    # Each question changes the settings and returns None, or returns BACK and changes nothing.
+
+    def ask_folder(self, settings: cap.Settings, can_go_back: bool = False):
         def validate(text: str):
-            folder = clean_path(text)
             if not text.strip():
-                return "Drag a folder here, or type its path."
+                return can_go_back or "Drag a folder here, or type its path."
+            folder = clean_path(text)
             if not folder.is_dir():
                 return "That folder doesn't exist."
             if not cap.list_images(folder):
                 return "There are no images in that folder (PNG, JPG, WEBP or BMP)."
             return True
 
-        folder = clean_path(self.ui.path("Drag your image folder here and press Enter:", validate=validate)).resolve()
+        hint = " (Enter alone goes back)" if can_go_back else ""
+        text = self.ui.path(f"Drag your image folder here and press Enter{hint}:", validate=validate)
+        if not text.strip():
+            return BACK
+        folder = clean_path(text).resolve()
         self.ui.say(f"  {len(cap.list_images(folder))} images found.")
-        return folder
+        settings.folder = str(folder)
 
-    def ask_base_model(self, default: str) -> str:
+    def ask_base_model(self, settings: cap.Settings):
         choices = [Choice(name, key) for key, (name, _) in cap.BASE_MODELS.items()]
-        return self.ui.select("Which model are you training on?", choices,
-                              default=default if default in cap.BASE_MODELS else None)
+        answer = self.ui.select("Which model are you training on?", [*choices, back()],
+                                default=settings.base_model if settings.base_model in cap.BASE_MODELS else None)
+        if answer == BACK:
+            return BACK
+        if settings.guide == cap.BASE_MODELS.get(settings.base_model, ("", ""))[1]:
+            settings.guide = cap.BASE_MODELS[answer][1]  # follow the new model's guide, unless one was picked
+        settings.base_model = answer
 
-    def ask_learns(self, default: str) -> str:
+    def ask_learns(self, settings: cap.Settings):
         choices = [Choice(name, key) for key, (name, _) in cap.LORA_TYPES.items()]
-        return self.ui.select("What should the LoRA learn?", choices,
-                              default=default if default in cap.LORA_TYPES else None)
+        answer = self.ui.select("What should the LoRA learn?", [*choices, back()],
+                                default=settings.learns if settings.learns in cap.LORA_TYPES else None)
+        if answer == BACK:
+            return BACK
+        settings.learns = answer
 
-    def ask_guide(self, settings: cap.Settings) -> None:
+    def ask_guide(self, settings: cap.Settings):
         builtin = cap.BASE_MODELS[settings.base_model][1]
         self.ui.say(f"  A guide tells the model how to write captions. Here's one: {GUIDE_EXAMPLE}")
         self.ui.say(f"  How to write your own: {GUIDE_HOWTO}")
@@ -385,23 +405,31 @@ class App:
         for path in cap.my_guides():
             choices.append(Choice(f"Use my guide: {cap.guide_title(path.read_text(encoding='utf-8'))}",
                                   f"mine:{relative(path)}"))
-        choices += [Choice("Yes, I have a guideline file", "file"), Choice("I'll type what I want", "type")]
+        choices += [Choice("Yes, I have a guideline file", "file"), Choice("I'll type what I want", "type"), back()]
         model_name = label(cap.BASE_MODELS, settings.base_model).split(" (")[0]
-        choice = self.ui.select(f"Do you have a captioning guideline for {model_name}?", choices)
-        self.pending_guideline = None
-        settings.instruction = ""
-        settings.guide = builtin
-        if choice.startswith("mine:"):
-            settings.guide = choice.removeprefix("mine:")
-        elif choice == "type":
-            settings.instruction = self.ui.text("What should the captions do? (one line)", validate=not_empty).strip()
-        elif choice == "file":
-            def validate(text: str):
-                return clean_path(text).is_file() or "That file doesn't exist."
-            self.pending_guideline = clean_path(
-                self.ui.path("Drag the guideline file here and press Enter:", validate=validate,
-                             only_directories=False)
-            )
+
+        def is_file(text: str):
+            return not text.strip() or clean_path(text).is_file() or "That file doesn't exist."
+
+        while True:
+            choice = self.ui.select(f"Do you have a captioning guideline for {model_name}?", choices)
+            if choice == BACK:
+                return BACK
+            guide, instruction, guideline = builtin, "", None
+            if choice.startswith("mine:"):
+                guide = choice.removeprefix("mine:")
+            elif choice == "type":
+                instruction = self.ui.text("What should the captions do? One line (Enter alone goes back):").strip()
+                if not instruction:
+                    continue
+            elif choice == "file":
+                text = self.ui.path("Drag the guideline file here and press Enter (Enter alone goes back):",
+                                    validate=is_file, only_directories=False)
+                if not text.strip():
+                    continue
+                guideline = clean_path(text)
+            settings.guide, settings.instruction, self.pending_guideline = guide, instruction, guideline
+            return
 
     def finish_guide(self, settings: cap.Settings) -> None:
         """Turn a guideline file into a guide once a model is ready, and let the user approve it."""
@@ -442,8 +470,8 @@ class App:
         models = cap.vision_models(self.client) if self.ensure_ollama() else []
         return cap.open_model("local", models[0][0], ollama_client=self.client) if models else None
 
-    def ask_writer(self, settings: cap.Settings) -> bool:
-        """Who writes. Asks again if the Claude API can't be signed in to, so something else can be picked."""
+    def ask_writer(self, settings: cap.Settings):
+        """Who writes. Back from a follow-up question, or a writer that can't be used, asks this again."""
         while True:
             choices = [
                 Choice("A model on this computer (Ollama)   free, and the images stay here", "local"),
@@ -451,68 +479,83 @@ class App:
                 Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5'))} to "
                        f"{dollars(online.cost_per_100('claude-opus-5-5'))} per 100 images", "claude"),
                 Choice("Codex", "later", disabled="coming soon"),
+                back(),
             ]
             kind = self.ui.select("Who should write the captions?", choices,
                                   default=settings.writer if settings.writer in offered(choices) else None)
+            if kind == BACK:
+                return BACK
             if kind == "local":
-                if not self.ask_local_model(settings):
-                    return False
-                settings.writer = "local"
-                return True
-            if kind in agents.AGENTS:
-                current = settings.model if settings.writer == kind else ""
-                settings.writer, settings.model = kind, self.ask_agent_model(kind, current)
-                if settings.checker == kind:  # it already looks at every image while writing
-                    settings.checker, settings.check_model = "none", ""
-                return True
-            current = settings.model if settings.writer == "claude" else online.DEFAULT_CLAUDE
-            model = self.ask_claude_model("write", current)
-            if self.ensure_claude(model):
-                settings.writer, settings.model = "claude", model
-                return True
+                if self.ask_local_model(settings) != BACK:
+                    settings.writer = "local"
+                    return
+            elif kind in agents.AGENTS:
+                model = self.ask_agent_model(kind, settings.model if settings.writer == kind else "")
+                if model != BACK:
+                    settings.writer, settings.model = kind, model
+                    if settings.checker == kind:  # it already looks at every image while writing
+                        settings.checker, settings.check_model = "none", ""
+                    return
+            else:
+                model = self.ask_claude_model("write", settings.model if settings.writer == "claude" else "")
+                if model != BACK and self.ensure_claude(model):
+                    settings.writer, settings.model = "claude", model
+                    return
 
-    def ask_checker(self, settings: cap.Settings) -> None:
+    def ask_checker(self, settings: cap.Settings):
+        """Whether another model checks the captions against the images, and if so, who."""
+        while True:
+            wanted = self.ui.select("Should another model check the captions against the images?", [
+                Choice("No   words the guide leaves out are still flagged, for free", "no"),
+                Choice("Yes", "yes"),
+                back(),
+            ], default="no" if settings.checker == "none" else "yes")
+            if wanted == BACK:
+                return BACK
+            if wanted == "no":
+                settings.checker, settings.check_model = "none", ""
+                return
+            if self.ask_who_checks(settings) != BACK:
+                return
+
+    def ask_who_checks(self, settings: cap.Settings):
         while True:
             choices = [
-                Choice("Nobody   words the guide leaves out are flagged for free", "none"),
                 *agent_choices("look at every image", leave_out=settings.writer),  # the writer already did
                 Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5', 'check'))}"
                        f" to {dollars(online.cost_per_100('claude-opus-5-5', 'check'))} per 100 images", "claude"),
                 Choice("Codex", "later", disabled="coming soon"),
+                back(),
             ]
             kind = self.ui.select("Who should check the captions?", choices,
-                                  default=settings.checker if settings.checker in offered(choices) else "none")
-            if kind == "none":
-                settings.checker, settings.check_model = "none", ""
-                return
+                                  default=settings.checker if settings.checker in offered(choices) else None)
+            if kind == BACK:
+                return BACK
             if kind in agents.AGENTS:
-                current = settings.check_model if settings.checker == kind else ""
-                settings.checker, settings.check_model = kind, self.ask_agent_model(kind, current)
-                return
-            model = self.ask_claude_model("check", settings.check_model if settings.checker == "claude"
-                                          else online.DEFAULT_CLAUDE)
-            if self.ensure_claude(model):
-                settings.checker, settings.check_model = "claude", model
-                return
+                model = self.ask_agent_model(kind, settings.check_model if settings.checker == kind else "")
+                if model != BACK:
+                    settings.checker, settings.check_model = kind, model
+                    return
+            else:
+                model = self.ask_claude_model("check", settings.check_model if settings.checker == "claude" else "")
+                if model != BACK and self.ensure_claude(model):
+                    settings.checker, settings.check_model = "claude", model
+                    return
 
     def ask_agent_model(self, kind: str, current: str) -> str:
-        """The agent's model. Agents without a list here use the model chosen in them."""
         agent = agents.AGENTS[kind]
-        if not agent.models:
-            return ""
-        notes = {"opus": "most accurate", "haiku": "fastest, uses the least of your plan"}
-        choices = [Choice(f"{name}   {notes.get(alias, '')}", alias) for alias, name in agent.models.items()]
-        return self.ui.select(f"Which model should {agent.name} use?", choices,
+        choices = [Choice(f"{name}   {note}" if note else name, model) for model, (name, note) in agent.models.items()]
+        return self.ui.select(f"Which model should {agent.name} use?", [*choices, back()],
                               default=current if current in agent.models else agent.default_model)
 
-    def ask_claude_model(self, job: str, default: str) -> str:
+    def ask_claude_model(self, job: str, current: str) -> str:
         notes = {"claude-opus-5-5": "most accurate · ", "claude-haiku-5-5": "fastest · "}
         choices = [Choice(f"{online.model_name(model)}   {notes.get(model, '')}"
                           f"about {dollars(online.cost_per_100(model, job))} per 100 images", model)
                    for model in online.CLAUDE_MODELS]
         task = "write" if job == "write" else "check"
-        return self.ui.select(f"Which Claude model should {task} the captions?", choices,
-                              default=default if default in online.CLAUDE_MODELS else online.DEFAULT_CLAUDE)
+        return self.ui.select(f"Which Claude model should {task} the captions?", [*choices, back()],
+                              default=current if current in online.CLAUDE_MODELS else online.DEFAULT_CLAUDE)
 
     def ensure_claude(self, model: str) -> bool:
         """Check the Claude API sign-in, and offer to paste a key when there is none."""
@@ -540,39 +583,45 @@ class App:
                 self.ui.say(f"  Saved in {short(online.save_key(key))}, readable only by you.")
             return True
 
-    def ask_local_model(self, settings: cap.Settings) -> bool:
+    def ask_local_model(self, settings: cap.Settings):
+        """The Ollama model that writes. BACK when there's none to use, so another writer can be picked."""
         if not self.ensure_ollama():
-            return False
+            return BACK
         models = cap.vision_models(self.client)
         if not models:
             question = f"There's no model that can read images yet. Download {cap.DEFAULT_MODEL} (about 6 GB)?"
             if not self.ui.confirm(question):
                 self.ui.say(f"  You can download it later with: ollama pull {cap.DEFAULT_MODEL}")
-                return False
+                return BACK
             self.download(cap.DEFAULT_MODEL)
             models = cap.vision_models(self.client)
             if not models:
-                return False
+                return BACK
         names = [name for name, _ in models]
         if len(names) == 1:
             settings.model = names[0]
             self.ui.say(f"  Captions will be written by {settings.model}.")
-            return True
+            return
         self.ui.say("  Bigger models write more accurate captions; smaller ones are faster.")
         choices = [Choice(f"{name}   {size / 1e9:.0f} GB", name) for name, size in models]
         default = settings.model if settings.model in names else names[0]
-        settings.model = self.ui.select("Which model should write the captions?", choices, default=default)
-        return True
+        answer = self.ui.select("Which model should write the captions?", [*choices, back()], default=default)
+        if answer == BACK:
+            return BACK
+        settings.model = answer
 
-    def ask_trigger(self, settings: cap.Settings) -> str:
+    def ask_trigger(self, settings: cap.Settings):
         choices = [Choice("[trigger] placeholder, AI-Toolkit fills it in (recommended)", cap.DEFAULT_TRIGGER),
-                   Choice("My own trigger word", "own"), Choice("No trigger word", "")]
+                   Choice("My own trigger word", "own"), Choice("No trigger word", ""), back()]
         current = settings.trigger if settings.trigger in (cap.DEFAULT_TRIGGER, "") else "own"
         choice = self.ui.select("How should each caption start?", choices, default=current)
+        if choice == BACK:
+            return BACK
         if choice != "own":
-            return choice
+            settings.trigger = choice
+            return
         suggestion = settings.trigger if current == "own" else cap.suggest_trigger(settings.images_dir.name)
-        return self.ui.text("Trigger word:", default=suggestion, validate=not_empty).strip()
+        settings.trigger = self.ui.text("Trigger word:", default=suggestion, validate=not_empty).strip()
 
     # --- Helpers ---------------------------------------------------------------
 
@@ -738,6 +787,10 @@ def agent_choices(what: str, leave_out: str = "") -> list[Choice]:
 
 def offered(choices: list[Choice]) -> list[str]:
     return [choice.value for choice in choices if not choice.disabled]
+
+
+def back() -> Choice:
+    return Choice("Back", BACK)
 
 
 def dollars(amount: float) -> str:

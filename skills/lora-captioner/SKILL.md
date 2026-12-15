@@ -10,7 +10,7 @@ Captioning should take no effort from the user. They say where the images are; y
 
 ## When the lora-captioner app opened you
 
-The app can open you (Claude Code, Gemini CLI or Antigravity CLI) in a captioned folder and ask you to do the job in `lora-captioner-job.md`, whose settings are final. Then skip steps 1 to 3 and the tool: do only the writing or checking it asks for, on the files in the current folder, exactly as written. Don't mention the steps you skipped or how this differs from the usual workflow. End with the short summary it asks for.
+The app can open you (Claude Code or Antigravity CLI) in a captioned folder and ask you to do the job in `lora-captioner-job.md`, whose settings are final. Then skip steps 1 to 3 and the tool: do only the writing or checking it asks for, on the files in the current folder, exactly as written. Don't mention the steps you skipped or how this differs from the usual workflow. End with the short summary it asks for.
 
 ## 1. Ask once, with defaults
 

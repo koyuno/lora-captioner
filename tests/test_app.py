@@ -92,8 +92,8 @@ def test_guideline_file_is_turned_into_a_guide(images, tmp_path):
     raw.write_text("Cookie settings | Sign in\nStart every caption with the subject. Never say anime.")
     guide = "# Lumen captions\n\nPlain.\n\n## Write\n\n- Subject first.\n\n## Leave out\n\n- Style: anime\n\n## Examples\n\nA dog."
     client = FakeClient(converted=guide)
-    ui = start(client, str(images), DEFAULT, DEFAULT, "file", str(raw), "local", DEFAULT, DEFAULT, True,
-               DEFAULT, "start", DEFAULT, "done")
+    ui = start(client, str(images), DEFAULT, DEFAULT, "file", str(raw), "local", DEFAULT, DEFAULT, DEFAULT,
+               True, "start", DEFAULT, "done")  # True: use the converted guide, asked after the questions
     converter = client.calls[0]
     assert converter.model == "qwen3.8:27b" and "Start every caption with the subject" in converter.messages[1]["content"]
     saved = cap.MY_GUIDES_DIR / "lumen.md"
@@ -106,8 +106,8 @@ def test_claude_turns_the_guideline_into_a_guide_when_it_writes(images, tmp_path
     raw = tmp_path / "lumen.txt"
     raw.write_text("Start every caption with the subject.")
     claude.converted = "# Lumen\n\nPlain.\n\n## Write\n\n- Subject first.\n\n## Examples\n\nA dog."
-    ui = start(FakeClient(), str(images), DEFAULT, DEFAULT, "file", str(raw), "claude", HAIKU, DEFAULT, True,
-               DEFAULT, "start", DEFAULT, "done")
+    ui = start(FakeClient(), str(images), DEFAULT, DEFAULT, "file", str(raw), "claude", HAIKU, DEFAULT, DEFAULT,
+               True, "start", DEFAULT, "done")
     assert "Turning lumen.txt into a guide with Claude Haiku 5.5" in ui.said
     assert (cap.MY_GUIDES_DIR / "lumen.md").read_text().startswith("# Lumen")
 
@@ -129,8 +129,10 @@ def test_a_ready_made_guide_file_is_not_converted(images, tmp_path):
     start(client, str(images), DEFAULT, DEFAULT, "file", str(ready), "local", DEFAULT, DEFAULT, DEFAULT,
           "start", DEFAULT, "done")
     assert len(client.calls) == len(client.captions) == 3  # no conversion call
-    ui = start(client, "new", str(images), DEFAULT, DEFAULT, "builtin", "local", DEFAULT, DEFAULT, DEFAULT, BACK, "quit")
+    ui = start(client, "new", str(images), DEFAULT, DEFAULT, "builtin",
+               BACK, BACK, BACK, BACK, "", "quit")  # back through every question, then Enter alone: home
     assert "Use my guide: Ready" in ui.offered["Do you have a captioning guideline for FLUX.2?"]  # offered next time
+    assert len(client.captions) == 3  # nothing more ran
 
 
 def test_no_model_yet_offers_a_download(images):
@@ -140,16 +142,19 @@ def test_no_model_yet_offers_a_download(images):
     assert f"Captions will be written by {cap.DEFAULT_MODEL}" in ui.said
 
 
-def test_declining_the_download_stops_without_saving(images):
+def test_declining_the_download_lets_you_pick_another_writer(images):
     client = FakeClient(models={})
-    start(client, str(images), DEFAULT, DEFAULT, "builtin", "local", False)
-    assert not client.captions and cap.load_presets() == ("", {})
+    start(client, *first_run(images, writer=("local", False, "claude-code", DEFAULT)),
+          session=FakeSession(caption_missing))
+    assert not client.pulled and not client.captions
+    assert cap.load_presets()[1]["odysseus"].writer == "claude-code"
 
 
 def test_ollama_missing_shows_where_to_get_it(images, monkeypatch):
     monkeypatch.setattr(app_module, "ollama_installed", lambda: False)
-    ui = start(FakeClient(up=False), str(images), DEFAULT, DEFAULT, "builtin", "local", False)
-    assert "https://ollama.com/download" in ui.said
+    ui = start(FakeClient(up=False), *first_run(images, writer=("local", False, "claude-code", DEFAULT)),
+               session=FakeSession(caption_missing))
+    assert "https://ollama.com/download" in ui.said and "Done: 3 captions" in ui.said
 
 
 def test_ollama_installed_but_not_running_is_started(images, monkeypatch):
@@ -168,7 +173,7 @@ def test_claude_writes_and_claude_checks(images, claude):
         return "Wide Shot of a tower, fix me." if image == "a.png" else GOOD
     claude.reply = reply
     client = FakeClient()
-    ui = start(client, *first_run(images, writer=("claude", HAIKU), checker=("claude", HAIKU),
+    ui = start(client, *first_run(images, writer=("claude", HAIKU), checker=("yes", "claude", HAIKU),
                                   end=("changes", "done")))
     assert not client.captions  # Ollama wasn't used
     writes, checks = claude.calls_by(HAIKU, "low"), claude.calls_by(HAIKU, "medium")
@@ -206,7 +211,7 @@ def test_checking_captions_that_already_exist(images, claude):
     client = FakeClient()
     start(client, *first_run(images))
     claude.reply = "OK"
-    ui = start(client, "again", DEFAULT, "change", "checker", "claude", HAIKU, "results", "check-all", "done")
+    ui = start(client, "again", DEFAULT, "change", "checker", "yes", "claude", HAIKU, "results", "check-all", "done")
     assert len(claude.calls_by(HAIKU, "medium")) == 3
     assert "Claude Haiku 5.5 checked 3 caption(s) and fixed 0." in ui.said
     assert any("Check all 3 captions with Claude Haiku 5.5" in str(t) for t in ui.offered["What next?"])
@@ -214,7 +219,8 @@ def test_checking_captions_that_already_exist(images, claude):
 
 def test_claude_code_writes_with_your_plan(images):
     session = FakeSession(caption_missing)
-    ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku")), session=session)
+    ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku"), checker=("yes", BACK, "no")),
+               session=session)  # had a look at who could check, then went back and said no
     call = session.calls[0]
     assert (call.kind, call.folder, call.model) == ("claude-code", images.parent / "odysseus_captioned", "haiku")
     assert call.job.startswith("# Caption 3 images") and "these images in this folder: a.png, b.jpg, c.webp" in call.job
@@ -227,19 +233,23 @@ def test_claude_code_writes_with_your_plan(images):
     # Claude Code isn't offered as the checker too: it already looked at every image. The other agents are.
     checkers = ui.offered["Who should check the captions?"]
     assert not any("Claude Code" in str(title) for title in checkers)
-    assert any("Gemini CLI" in str(title) for title in checkers)
+    assert any("Antigravity CLI" in str(title) for title in checkers)
+    assert cap.load_presets()[1]["odysseus"].checker == "none"
 
 
-def test_gemini_cli_writes_with_the_model_chosen_in_it(images):
+def test_antigravity_writes_with_the_model_you_pick(images):
     session = FakeSession(caption_missing)
-    ui = start(FakeClient(), *first_run(images, writer=("gemini-cli",)), session=session)  # no model question
+    ui = start(FakeClient(), *first_run(images, writer=("antigravity", DEFAULT)), session=session)
     call = session.calls[0]
-    assert (call.kind, call.model) == ("gemini-cli", "") and call.job.startswith("# Caption 3 images")
-    assert "Opening Gemini CLI to write 3 captions, with your Google account." in ui.said
-    assert "trust the folder" not in ui.said  # it doesn't ask
-    assert "Written by   Gemini CLI, with your Google account" in ui.said and "Done: 3 captions" in ui.said
+    assert (call.kind, call.model) == ("antigravity", "gemini-4-hydrogen-medium")  # the default: on every plan
+    assert call.job.startswith("# Caption 3 images")
+    assert "Opening Antigravity CLI to write 3 captions, with your Google account." in ui.said
+    assert 'press Enter for "Yes, I trust this folder"' in ui.said
+    assert "Written by   Antigravity CLI (Gemini 4 Hydrogen), with your Google account" in ui.said
+    models = ui.offered["Which model should Antigravity CLI use?"]
+    assert "Gemini 4 Neon   most accurate, paid Google AI plans" in models
     saved = cap.load_presets()[1]["odysseus"]
-    assert (saved.writer, saved.model) == ("gemini-cli", "")
+    assert (saved.writer, saved.model) == ("antigravity", "gemini-4-hydrogen-medium")
 
 
 def test_unfinished_agent_work_is_reported_and_continued_later(images):
@@ -257,7 +267,7 @@ def test_unfinished_agent_work_is_reported_and_continued_later(images):
 def test_an_agent_that_doesnt_open_is_reported(images):
     def fail(job, folder):
         raise cap.CaptionError("Antigravity CLI didn't open: no such file")
-    ui = start(FakeClient(), *first_run(images, writer=("antigravity",)), session=FakeSession(fail))
+    ui = start(FakeClient(), *first_run(images, writer=("antigravity", DEFAULT)), session=FakeSession(fail))
     assert "Antigravity CLI didn't open: no such file" in ui.said
     assert "a.png: no caption yet; run again to finish it" in ui.said
 
@@ -267,7 +277,8 @@ def test_claude_code_checks_captions_from_a_local_model(images):
         (folder / "b.txt").write_text("[trigger], A tower with a crow on top.")
     session = FakeSession(fix_b)
     client = FakeClient()
-    ui = start(client, *first_run(images, checker=("claude-code", DEFAULT), end=("changes", "done")), session=session)
+    ui = start(client, *first_run(images, checker=("yes", "claude-code", DEFAULT), end=("changes", "done")),
+               session=session)
     call = session.calls[0]
     assert len(client.captions) == 3 and call.model == "opus"  # the local model wrote, Claude Code (Opus) checked
     assert call.job.startswith("# Check 3 captions") and 'keep "[trigger], " at the start' in call.job
@@ -282,13 +293,13 @@ def test_antigravity_checks_what_claude_code_wrote(images):
         else:
             (folder / "c.txt").write_text("[trigger], A tower at night.")
     session = FakeSession(act)
-    ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku"), checker=("antigravity",)),
+    neon = "gemini-4-neon-medium"
+    ui = start(FakeClient(), *first_run(images, writer=("claude-code", "haiku"), checker=("yes", "antigravity", neon)),
                session=session)
-    assert [(call.kind, call.model) for call in session.calls] == [("claude-code", "haiku"), ("antigravity", "")]
+    assert [(call.kind, call.model) for call in session.calls] == [("claude-code", "haiku"), ("antigravity", neon)]
     assert "Opening Antigravity CLI to check 3 captions, with your Google account." in ui.said
-    assert 'press Enter for "Yes, I trust this folder"' in ui.said
-    assert "Antigravity CLI checked 3 caption(s) and fixed 1." in ui.said
-    assert "Checked by   Antigravity CLI, with your Google account" in ui.said
+    assert "Antigravity CLI (Gemini 4 Neon) checked 3 caption(s) and fixed 1." in ui.said
+    assert "Checked by   Antigravity CLI (Gemini 4 Neon), with your Google account" in ui.said
 
 
 def test_flagged_captions_are_redone_by_the_agent(images):
@@ -303,12 +314,12 @@ def test_flagged_captions_are_redone_by_the_agent(images):
 
 def test_only_installed_agents_are_offered(images, monkeypatch):
     monkeypatch.setattr(agents, "installed", lambda kind: kind == "antigravity")
-    with pytest.raises(AssertionError, match=r"'claude-code' isn't offered .*\['local', 'antigravity', 'claude'\]"):
+    with pytest.raises(AssertionError, match=r"'claude-code' isn't offered .*\['local', 'antigravity', 'claude', '__back__'\]"):
         start(FakeClient(), str(images), DEFAULT, DEFAULT, "builtin", "claude-code")
     monkeypatch.setattr(agents, "installed", lambda kind: False)
     ui = start(FakeClient(), *first_run(images))
     writers = ui.offered["Who should write the captions?"]
-    assert "An AI agent with your plan (Claude Code, Gemini CLI, Antigravity CLI)" in writers  # disabled: none installed
+    assert "An AI agent with your plan (Claude Code, Antigravity CLI)" in writers  # disabled: none installed
     assert not any("with your Claude plan" in str(title) for title in writers)
 
 
@@ -322,10 +333,32 @@ def test_change_something_before_starting(images):
     assert client.captions[0].model == "qwen2.5vl:7b"
 
 
+def test_back_goes_to_the_previous_question(images, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "x.png").write_bytes(b"fake image")
+    client = FakeClient()
+    ui = start(client, str(other), "anime", BACK, BACK,      # back from "What should the LoRA learn?" to the folder
+               str(images), "flux2", DEFAULT,
+               "type", "",                                # Enter alone: back to the guide question
+               "builtin",
+               "claude-code", BACK,                       # back from Claude Code's model to "Who should write"
+               "local", DEFAULT,
+               "yes", BACK, "no",                         # back from "Who should check" to "Should another model..."
+               DEFAULT,
+               BACK, "",                                  # back from the summary to the last question: no trigger
+               "start", DEFAULT, "done")
+    saved = cap.load_presets()[1]["odysseus"]
+    assert (saved.folder, saved.base_model, saved.instruction) == (str(images.resolve()), "flux2", "")
+    assert (saved.writer, saved.checker, saved.trigger) == ("local", "none", "")
+    assert (images.parent / "odysseus_captioned" / "a.txt").read_text() == GOOD
+    assert ui.transcript.count(("path", "Drag your image folder here and press Enter:", str(images))) == 1
+
+
 def test_back_returns_home_and_saved_settings_can_be_renamed_and_deleted(images):
     client = FakeClient()
     start(client, *first_run(images))
-    start(client, "new", str(images), DEFAULT, DEFAULT, "builtin", "local", DEFAULT, DEFAULT, DEFAULT, BACK, "quit")
+    start(client, "new", "", "again", DEFAULT, BACK, "quit")  # Enter alone at the folder, Back at the summary: home
     assert len(client.captions) == 3  # nothing ran
     cap.save_presets("odysseus", {"odysseus": cap.load_presets()[1]["odysseus"], "other": cap.Settings(folder="/x")})
     start(client, "saved", "odysseus", "rename", "ody", "saved", "other", "delete", True, "quit")
@@ -371,7 +404,7 @@ def test_folder_question_explains_bad_answers(tmp_path):
     (tmp_path / "empty").mkdir()
     ui = Capture(str(tmp_path / "empty"))
     with pytest.raises(AssertionError, match="no images"):
-        App(ui, connect=FakeClient).ask_folder()
+        App(ui, connect=FakeClient).ask_folder(cap.Settings())
     assert ui.validate("") == "Drag a folder here, or type its path."
     assert ui.validate(str(tmp_path / "nope")) == "That folder doesn't exist."
 
