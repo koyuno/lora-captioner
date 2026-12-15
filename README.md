@@ -16,7 +16,7 @@ In our test on seven images, the plain request gave 28 style and mood words. lor
 
 ## Get started
 
-You need [Python 3.11 or newer](https://www.python.org/downloads/), and either [Ollama](https://ollama.com/download) to caption on your computer or a [Claude API sign-in](#claude-online) to caption online.
+You need [Python 3.11 or newer](https://www.python.org/downloads/), and something to write the captions: [Ollama](https://ollama.com/download) on your computer, [Claude Code](#with-your-claude-plan-claude-code) with your Claude plan, or the [Claude API](#with-the-claude-api-pay-per-image).
 
 1. Get this repo: `git clone https://github.com/koyuno/lora-captioner.git`, or **Code → Download ZIP** on GitHub.
 2. Open it:
@@ -33,8 +33,8 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/), and either [
 ? Do you have a captioning guideline for FLUX.2? No, use the built-in guide: FLUX.2 style captions
 ? Who should write the captions? A model on this computer (Ollama)
 ? Which model should write the captions? qwen3.8:27b
-? Who should check the captions? Claude, online
-? Which Claude model should check the captions? Claude Haiku 5.5
+? Who should check the captions? Claude Code, with your Claude plan
+? Which Claude model should check the captions? Claude Haiku
 ? How should each caption start? [trigger] placeholder, AI-Toolkit fills it in (recommended)
 
   Ready to caption 48 images
@@ -42,7 +42,7 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/), and either [
     Training     FLUX.2 (klein or dev) · a style
     Captions     FLUX.2 style captions · start with [trigger]
     Written by   qwen3.8:27b on this computer
-    Checked by   Claude Haiku 5.5, online (about $0.07)
+    Checked by   Claude Code (Claude Haiku), with your Claude plan
     Saved to     ~/Desktop/odysseus_captioned
 ```
 
@@ -79,6 +79,7 @@ python3 describe_images.py --help  # the command line, for scripts and agents
 | `describe_images.py` | The command line |
 | `captioner.py` | The engine both use: guides, captioning, checking, saved settings |
 | `online.py` | Claude, through the Claude API |
+| `claude_code.py` | Opens Claude Code with your Claude plan, with the job typed in |
 | `guides/` | The built-in caption guides |
 | `skills/lora-captioner/` | The agent skill |
 | `start.bat`, `start.command`, `start.sh` | Launchers: set up `.venv` the first time, then open the app |
@@ -111,7 +112,7 @@ python3 describe_images.py --input ~/Desktop/odysseus --checker claude --check-m
 | `--input DIR` | `input/` | A folder of images, or a folder of dataset folders |
 | `--output DIR` | next to the images | Where the captioned copy goes |
 | `--dataset NAME` | all | Caption only this folder inside `--input` |
-| `--writer local\|claude` | `local` | Who writes the captions: Ollama on this computer, or Claude online |
+| `--writer local\|claude` | `local` | Who writes the captions: Ollama on this computer, or the Claude API. (Claude Code with your plan works from the app.) |
 | `--model NAME` | `qwen2.5vl:7b`, or `claude-opus-5-5` for Claude | The writer's model |
 | `--checker none\|claude` | `none` | Who checks the captions against the images afterwards |
 | `--check-model NAME` | `claude-opus-5-5` | The checker's model |
@@ -152,9 +153,24 @@ Having a second local model check the captions didn't pay off in testing: the sa
 
 ## Claude, online
 
-Claude can write the captions, check them, or both. To check, Claude looks at every image again next to its caption, and fixes what's wrong or answers OK.
+Claude can write the captions, check them, or both. To check, Claude looks at every image again next to its caption, and fixes only what's wrong.
 
-In our test, Claude Haiku 5.5 checked the seven captions from `qwen2.5vl:7b` in 15 seconds, for less than one cent in total. It fixed all six mistakes we'd found: a full-body shot called a close-up, a high angle called top-down, a miscounted tool rack, a bow described as aimed, "low-poly" slipping in, and a beard described as "no facial hair". Captions from a strong model mostly got an OK or a small edit.
+In our test, Claude Haiku checked the seven captions from `qwen2.5vl:7b` in 15 seconds and fixed all six mistakes we'd found: a full-body shot called a close-up, a high angle called top-down, a miscounted tool rack, a bow described as aimed, "low-poly" slipping in, and a beard described as "no facial hair". Captions from a strong model mostly got an OK or a small edit.
+
+There are two ways to use Claude.
+
+### With your Claude plan (Claude Code)
+
+If you have [Claude Code](https://claude.com/claude-code) and a Claude plan, choose **Claude Code, with your Claude plan**. When it's time, the app opens Claude Code right there in your terminal, in the captioned folder, with this repo's skill loaded and the job already typed in. You watch it work, then type `/exit` to come back to the app's results.
+
+- The first time in a folder, Claude Code asks whether you trust it. Press the down arrow to pick **Yes, I trust this folder**, then Enter (the highlighted answer is No).
+- It writes the caption files without asking each time, and it has no shell: it can only read and edit files in that folder.
+- It uses your plan's usage. For big folders it splits the images across subagents.
+- It's your own Claude Code session. The app never calls Claude in the background with your plan; Anthropic doesn't allow third-party tools to do that.
+
+### With the Claude API (pay per image)
+
+Choose **Claude API** for a run that needs no watching, or if you don't use Claude Code. Online models work on four images at a time.
 
 | Model | Writing 100 images | Checking 100 images |
 |---|---|---|
@@ -169,7 +185,7 @@ It needs a Claude API sign-in, which is separate from a Claude plan:
 - **Sign in:** `ant auth login` (on macOS, install it with `brew install anthropics/tap/ant`), or
 - **API key:** create one at [platform.claude.com](https://platform.claude.com/keys/api-keys) and set `ANTHROPIC_API_KEY`. The app can also take a pasted key and remember it for you, readable only by you.
 
-Max, Ultra and Team plans include monthly API credits. Anthropic doesn't allow third-party tools to run on a Pro or Max plan's own usage, so lora-captioner always goes through the API. Images you caption or check online are sent to Anthropic. Gemini and OpenAI are next.
+Max, Ultra and Team plans include monthly API credits. Either way, images you caption or check with Claude are sent to Anthropic. Gemini and OpenAI are next.
 
 ## Training with AI-Toolkit
 
