@@ -53,6 +53,7 @@ If they give a link or a file, turn it into a guide before captioning:
 3. Choose who writes the captions:
    - **A local model**, when Ollama is installed (`ollama --version` works). Free, private, any number of images. Use the biggest installed model whose `ollama show <model>` lists `vision`: in testing, bigger models made far fewer mistakes. If there is none, ask before running `ollama pull qwen2.5vl:7b` (a 6 GB download).
    - **You**, when Ollama isn't installed or the user asks. Fine for up to about 40 images; say that it uses their agent usage, then go to step 4b.
+   - **Claude through the Claude API**, when the user asks for it and has a Claude API sign-in (`ant auth login`) or `ANTHROPIC_API_KEY`. Add `--writer claude` to the command in step 4a: Claude Opus 5.5 by default, or `--model claude-haiku-5-5` to keep it cheap (about $0.09 per 100 images). A Claude Pro or Max plan can't be used for this; it has to be the API.
 
 ## 4a. Caption with the local model
 
@@ -77,7 +78,7 @@ Run this from the tool folder (on Windows, `.venv\Scripts\python`):
 
 ## 5. Check the captions
 
-Small models make mistakes, and the same model checking its own work misses them. You are the second pair of eyes:
+Small models make mistakes, and the same model checking its own work misses them. You are the second pair of eyes. (For big sets, the tool can also have Claude check every caption through the Claude API: add `--checker claude --check-model claude-haiku-5-5` to the command, which costs about $0.14 per 100 images.)
 
 1. Start with the captions the tool flagged for leave-out words.
 2. Look at the images next to their captions: all of them for up to 20 images; for bigger sets, every flagged one plus 10 spread across the set.

@@ -1,6 +1,6 @@
 # lora-captioner
 
-Caption LoRA training images with a vision model that runs on your own computer through [Ollama](https://ollama.com).
+Caption LoRA training images with a vision model on your own computer ([Ollama](https://ollama.com)) or online (Claude), and have Claude check the captions if you like.
 
 Point it at a folder of images, answer a few questions, and get the same images back with a `.txt` caption beside each one. That's the dataset format [AI-Toolkit](https://github.com/ostris/ai-toolkit), kohya_ss, OneTrainer and most other LoRA trainers read.
 
@@ -16,7 +16,7 @@ In our test on seven images, the plain request gave 28 style and mood words. lor
 
 ## Get started
 
-You need [Ollama](https://ollama.com/download) and [Python 3.11 or newer](https://www.python.org/downloads/).
+You need [Python 3.11 or newer](https://www.python.org/downloads/), and either [Ollama](https://ollama.com/download) to caption on your computer or a [Claude API sign-in](#claude-online) to caption online.
 
 1. Get this repo: `git clone https://github.com/koyuno/lora-captioner.git`, or **Code → Download ZIP** on GitHub.
 2. Open it:
@@ -31,7 +31,10 @@ You need [Ollama](https://ollama.com/download) and [Python 3.11 or newer](https:
 ? Which model are you training on? FLUX.2 (klein or dev)
 ? What should the LoRA learn? A style
 ? Do you have a captioning guideline for FLUX.2? No, use the built-in guide: FLUX.2 style captions
+? Who should write the captions? A model on this computer (Ollama)
 ? Which model should write the captions? qwen3.8:27b
+? Who should check the captions? Claude, online
+? Which Claude model should check the captions? Claude Haiku 5.5
 ? How should each caption start? [trigger] placeholder, AI-Toolkit fills it in (recommended)
 
   Ready to caption 48 images
@@ -39,6 +42,7 @@ You need [Ollama](https://ollama.com/download) and [Python 3.11 or newer](https:
     Training     FLUX.2 (klein or dev) · a style
     Captions     FLUX.2 style captions · start with [trigger]
     Written by   qwen3.8:27b on this computer
+    Checked by   Claude Haiku 5.5, online (about $0.07)
     Saved to     ~/Desktop/odysseus_captioned
 ```
 
@@ -73,7 +77,8 @@ python3 describe_images.py --help  # the command line, for scripts and agents
 |---|---|
 | `app.py` | The guided terminal app |
 | `describe_images.py` | The command line |
-| `captioner.py` | The engine both use: guides, captioning, saved settings |
+| `captioner.py` | The engine both use: guides, captioning, checking, saved settings |
+| `online.py` | Claude, through the Claude API |
 | `guides/` | The built-in caption guides |
 | `skills/lora-captioner/` | The agent skill |
 | `start.bat`, `start.command`, `start.sh` | Launchers: set up `.venv` the first time, then open the app |
@@ -97,6 +102,7 @@ Have a model maker's captioning guideline? Save it as a text file and choose **Y
 ```bash
 python3 describe_images.py --input ~/Desktop/odysseus      # captions go to ~/Desktop/odysseus_captioned
 python3 describe_images.py --preset odysseus               # settings you saved in the app
+python3 describe_images.py --input ~/Desktop/odysseus --checker claude --check-model claude-haiku-5-5
 ```
 
 | Option | Default | What it does |
@@ -105,7 +111,10 @@ python3 describe_images.py --preset odysseus               # settings you saved 
 | `--input DIR` | `input/` | A folder of images, or a folder of dataset folders |
 | `--output DIR` | next to the images | Where the captioned copy goes |
 | `--dataset NAME` | all | Caption only this folder inside `--input` |
-| `--model NAME` | `qwen2.5vl:7b` | Any Ollama model that can read images |
+| `--writer local\|claude` | `local` | Who writes the captions: Ollama on this computer, or Claude online |
+| `--model NAME` | `qwen2.5vl:7b`, or `claude-opus-5-5` for Claude | The writer's model |
+| `--checker none\|claude` | `none` | Who checks the captions against the images afterwards |
+| `--check-model NAME` | `claude-opus-5-5` | The checker's model |
 | `--guide NAME_OR_FILE` | `flux2` | A built-in guide name, or the path to your own |
 | `--instruction TEXT` | none | Extra directions for the model; they win over the guide |
 | `--trigger TEXT` | `[trigger]` | Put before every caption, followed by `, `. Use `--trigger=""` for none |
@@ -128,6 +137,8 @@ guide = "flux2"
 instruction = ""
 writer = "local"
 model = "qwen3.8:27b"
+checker = "claude"
+check_model = "claude-haiku-5-5"
 trigger = "[trigger]"
 ```
 
@@ -136,6 +147,29 @@ trigger = "[trigger]"
 Any Ollama model that can read images works; browse them on [ollama.com](https://ollama.com/search?c=vision). `qwen2.5vl:7b` is the default download (6 GB). The app lists the models you have, biggest first.
 
 Bigger models write noticeably better captions. In our test, `qwen3.8:27b` flagged all seven captions `qwen2.5vl:7b` wrote, catching wrong shot sizes, miscounted objects and a beard described as "no facial hair". If you can run a bigger model, let it write. On models that can think before answering, thinking is turned off: in testing it made each caption about four times slower.
+
+Having a second local model check the captions didn't pay off in testing: the same model approved its own mistakes, and a bigger one took as long as letting it write in the first place. That's why checking is done online.
+
+## Claude, online
+
+Claude can write the captions, check them, or both. To check, Claude looks at every image again next to its caption, and fixes what's wrong or answers OK.
+
+In our test, Claude Haiku 5.5 checked the seven captions from `qwen2.5vl:7b` in 15 seconds, for less than one cent in total. It fixed all six mistakes we'd found: a full-body shot called a close-up, a high angle called top-down, a miscounted tool rack, a bow described as aimed, "low-poly" slipping in, and a beard described as "no facial hair". Captions from a strong model mostly got an OK or a small edit.
+
+| Model | Writing 100 images | Checking 100 images |
+|---|---|---|
+| Claude Opus 5.5 (most accurate) | about $3.60 | about $5.50 |
+| Claude Sonnet 5.5 | about $1.80 | about $2.75 |
+| Claude Haiku 5.5 (fastest) | about $0.09 | about $0.14 |
+
+These are estimates from the token counts we measured; see [current prices](https://platform.claude.com/docs/en/about-claude/pricing).
+
+It needs a Claude API sign-in, which is separate from a Claude plan:
+
+- **Sign in:** `ant auth login` (on macOS, install it with `brew install anthropics/tap/ant`), or
+- **API key:** create one at [platform.claude.com](https://platform.claude.com/keys/api-keys) and set `ANTHROPIC_API_KEY`. The app can also take a pasted key and remember it for you, readable only by you.
+
+Max, Ultra and Team plans include monthly API credits. Anthropic doesn't allow third-party tools to run on a Pro or Max plan's own usage, so lora-captioner always goes through the API. Images you caption or check online are sent to Anthropic. Gemini and OpenAI are next.
 
 ## Training with AI-Toolkit
 
