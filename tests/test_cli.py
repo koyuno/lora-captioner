@@ -28,6 +28,7 @@ def run(capsys, *argv):
 def test_a_folder_of_images_goes_next_to_it(client, images, capsys):
     code, out = run(capsys, "--input", str(images))
     assert code == 0 and "3 captioned" in out
+    assert client.released == [cap.DEFAULT_MODEL]  # the model's memory is freed at the end
     assert (images.parent / "odysseus_captioned" / "a.txt").read_text() == f"[trigger], {GOOD}"
     assert client.captions[0].model == cap.DEFAULT_MODEL and client.captions[0].think is None
 
@@ -117,7 +118,7 @@ def test_saved_claude_settings_switch_back_to_a_local_model(client, claude, imag
 
 
 @pytest.mark.parametrize("writer, checker, name", [("claude-code", "none", "Claude Code"),
-                                                   ("local", "antigravity", "Antigravity CLI")])
+                                                   ("local", "claude-code", "Claude Code")])
 def test_agent_settings_point_to_the_app(client, images, capsys, writer, checker, name):
     cap.save_presets("a", {"a": cap.Settings(folder=str(images), writer=writer, checker=checker)})
     code, out = run(capsys, "--preset", "a")

@@ -1,4 +1,4 @@
-"""The AI agent the user already has, with their own plan: Claude Code or Antigravity CLI.
+"""The AI agent the user already has, with their own plan: Claude Code.
 
 The app writes the job to a file in the captions folder, then opens the agent in this terminal,
 in that folder, and asks it to do the job. The user watches it work and types /exit to come back.
@@ -14,7 +14,6 @@ and no PowerShell (which Windows turns on by itself); a Bash rule also covers it
 
 from __future__ import annotations
 
-import json
 import shutil
 import signal
 import subprocess
@@ -27,7 +26,6 @@ JOB_FILE = "lora-captioner-job.md"  # in the captions folder while the agent wor
 REQUEST = f"Do the captioning job in {JOB_FILE} in this folder. Its settings are final, so don't ask about them."
 GROUP_SIZE = 10  # images per subagent in big folders, so the agent's own context stays small
 EXIT_LINE = "Type /exit to go back to lora-captioner."
-ANTIGRAVITY_NO_COMMANDS = json.dumps({"permissions": {"deny": ["command(*)"]}})  # for this session only
 
 
 @dataclass(frozen=True)
@@ -36,6 +34,7 @@ class Agent:
     program: str
     account: str  # what it runs on
     trust: str  # what to press when it asks whether you trust the folder
+    flags: tuple[str, ...]  # edits in the folder need no asking, and there's no terminal
     models: dict[str, tuple[str, str]]  # the name the agent knows a model by: (its name here, a note)
     default_model: str
 
@@ -44,20 +43,15 @@ AGENTS = {
     "claude-code": Agent(
         "Claude Code", "claude", "your Claude plan",
         'press the down arrow to pick "Yes, I trust this folder", then Enter',
+        ("--disallowedTools", "Bash", "PowerShell", "--permission-mode", "acceptEdits"),
         {"opus": ("Claude Opus", "most accurate"),
          "sonnet": ("Claude Sonnet", ""),
          "haiku": ("Claude Haiku", "fastest, uses the least of your plan")},
         "opus",
     ),
-    # Antigravity's own names for these models, at its default (medium) thinking level: see `agy models`.
-    "antigravity": Agent(
-        "Antigravity CLI", "agy", "your Google account", 'press Enter for "Yes, I trust this folder"',
-        {"gemini-4-neon-medium": ("Gemini 4 Neon", "most accurate, paid Google AI plans"),
-         "gemini-4-carbon-medium": ("Gemini 4 Carbon", "paid Google AI plans"),
-         "gemini-4-hydrogen-medium": ("Gemini 4 Hydrogen", "fastest, uses the least of your plan, every plan")},
-        "gemini-4-hydrogen-medium",
-    ),
 }
+# Not Antigravity or other Google agents: Google's terms forbid "using AI-generated content from our
+# services to develop machine learning models", and these captions exist to train a LoRA.
 
 
 def installed(kind: str) -> bool:
@@ -121,14 +115,10 @@ def check_job(images: list[str], guide: str, instruction: str, trigger: str) -> 
 def command(kind: str, model: str) -> list[str]:
     """The command that opens the agent with the request typed in."""
     agent = AGENTS[kind]
-    line = [shutil.which(agent.program) or agent.program]
-    if kind == "claude-code":
-        line += ["--disallowedTools", "Bash", "PowerShell", "--permission-mode", "acceptEdits"]
-    else:
-        line += ["--mode", "accept-edits", "--settings", ANTIGRAVITY_NO_COMMANDS]
+    line = [shutil.which(agent.program) or agent.program, *agent.flags]
     if model:
         line += ["--model", model]
-    return line + ([REQUEST] if kind == "claude-code" else ["--prompt-interactive", REQUEST])
+    return line + [REQUEST]
 
 
 def open_session(kind: str, job: str, folder: Path, model: str = "") -> int:

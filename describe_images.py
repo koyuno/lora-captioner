@@ -99,6 +99,33 @@ def pick_model(kind: str, given: str | None, saved_kind: str, saved_model: str) 
     return DEFAULT_MODELS.get(kind, "")
 
 
+def caption_jobs(jobs, writer, checker, guide: str, instruction: str, trigger: str, overwrite: bool) -> int:
+    """Caption (and check) each folder, print what happened, and return how many images failed."""
+    failed = 0
+    for images_dir, out_dir in jobs:
+        if not cap.list_images(images_dir):
+            print(f"{images_dir.name}: no images, skipped.")
+            continue
+        result = cap.caption_folder(
+            writer, images_dir, out_dir, guide=guide, instruction=instruction, trigger=trigger,
+            overwrite=overwrite,
+        )
+        failed += len(result.failed)
+        print(f"{images_dir.name}: {result.captioned} captioned, {result.skipped} already done -> {out_dir}")
+        if checker and result.written:
+            check = cap.check_folder(
+                checker, out_dir, guide=guide, instruction=instruction, trigger=trigger, only=set(result.written),
+            )
+            failed += len(check.failed)
+            print(f"  {checker.label} checked {check.checked} caption(s) and fixed {len(check.changed)}")
+            for caption_file in check.changed:
+                print(f"    fixed {caption_file}")
+            result.flagged = cap.flag_captions(out_dir, cap.leave_out_terms(guide))
+        for caption_file, words in result.flagged.items():
+            print(f"  {caption_file} uses words the guide says to leave out: {', '.join(words)}")
+    return failed
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     online.load_saved_key()
@@ -132,28 +159,10 @@ def main(argv: list[str] | None = None) -> int:
 
     checked_by = f", checked by {checker.label}" if checker else ""
     print(f"Captioning {len(jobs)} folder(s) with {writer.label}{checked_by}, guide: {guide_name}")
-    failed = 0
-    for images_dir, out_dir in jobs:
-        if not cap.list_images(images_dir):
-            print(f"{images_dir.name}: no images, skipped.")
-            continue
-        result = cap.caption_folder(
-            writer, images_dir, out_dir, guide=guide, instruction=instruction, trigger=trigger,
-            overwrite=args.overwrite,
-        )
-        failed += len(result.failed)
-        print(f"{images_dir.name}: {result.captioned} captioned, {result.skipped} already done -> {out_dir}")
-        if checker and result.written:
-            check = cap.check_folder(
-                checker, out_dir, guide=guide, instruction=instruction, trigger=trigger, only=set(result.written),
-            )
-            failed += len(check.failed)
-            print(f"  {checker.label} checked {check.checked} caption(s) and fixed {len(check.changed)}")
-            for caption_file in check.changed:
-                print(f"    fixed {caption_file}")
-            result.flagged = cap.flag_captions(out_dir, cap.leave_out_terms(guide))
-        for caption_file, words in result.flagged.items():
-            print(f"  {caption_file} uses words the guide says to leave out: {', '.join(words)}")
+    try:
+        failed = caption_jobs(jobs, writer, checker, guide, instruction, trigger, args.overwrite)
+    finally:
+        cap.release(writer)  # free the memory (usually the GPU's) a model on this computer holds
     if failed:
         print(f"{failed} image(s) failed. Run the same command again to retry them.")
     return 1 if failed else 0

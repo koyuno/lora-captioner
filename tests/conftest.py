@@ -19,6 +19,13 @@ CONVERT_MARK = "You turn captioning guidelines"
 class FakeClient:
     """Stands in for ollama.Client: two vision models (the bigger one can think) and a text-only one."""
 
+    LIBRARY = {  # what pull can download from ollama.com, and what each model can do
+        "qwen2.5vl:7b": (6_000_000_000, ["completion", "vision"]),
+        "qwen3.8:27b": (18_000_000_000, ["completion", "vision", "thinking"]),
+        "molmo3:8b": (5_000_000_000, ["completion", "vision"]),
+        "smollm:latest": (100_000_000, ["completion"]),
+    }
+
     def __init__(self, caption=GOOD, models=None, converted=None, up=True):
         self.caption = caption
         self.models = dict(models if models is not None else {
@@ -30,6 +37,7 @@ class FakeClient:
         self.up = up
         self.calls = []
         self.pulled = []
+        self.released = []
 
     def _check_up(self):
         if not self.up:
@@ -58,9 +66,16 @@ class FakeClient:
 
     def pull(self, model, stream=True):
         self.pulled.append(model)
+        name = model if ":" in model else f"{model}:latest"
+        if name not in self.LIBRARY:
+            raise ollama.ResponseError("pull model manifest: file does not exist", 404)
         yield SimpleNamespace(status="pulling", digest="sha256:abc", total=100, completed=40)
         yield SimpleNamespace(status="pulling", digest="sha256:abc", total=100, completed=100)
-        self.models[model] = (6_000_000_000, ["completion", "vision"])
+        self.models[name] = self.LIBRARY[name]
+
+    def generate(self, model, keep_alive=None, **kwargs):
+        if keep_alive == 0:  # how Ollama is told to free a model's memory
+            self.released.append(model)
 
     @property
     def captions(self):

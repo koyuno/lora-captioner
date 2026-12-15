@@ -118,9 +118,9 @@ class Settings:
     learns: str = "style"
     guide: str = DEFAULT_GUIDE
     instruction: str = ""
-    writer: str = "local"     # local (Ollama), an agent (claude-code, antigravity) or claude (the API)
+    writer: str = "local"     # local (Ollama), claude-code (with a Claude plan) or claude (the API)
     model: str = DEFAULT_MODEL
-    checker: str = "none"     # none, an agent or claude
+    checker: str = "none"     # none, claude-code or claude
     check_model: str = ""
     trigger: str = DEFAULT_TRIGGER
 
@@ -381,6 +381,19 @@ class OllamaModel:
             think=self.think, options=context_options(system + message["content"]) or None,
         )
         return response.message.content.strip()
+
+    def release(self) -> None:
+        """Free the memory the model holds (usually the GPU's). Ollama loads it again when it's next needed."""
+        try:
+            self.client.generate(model=self.name, keep_alive=0)
+        except Exception:  # Ollama has stopped already: nothing to free
+            pass
+
+
+def release(model) -> None:
+    """Free a model's memory when it's done, if it holds any (models on this computer do)."""
+    if hasattr(model, "release"):
+        model.release()
 
 
 def open_model(kind: str, name: str, job: str = "write", ollama_client: ollama.Client | None = None) -> Model:

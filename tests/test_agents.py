@@ -1,6 +1,5 @@
-"""Opening the user's own agent: the command for each one, the job file, and the jobs it gets."""
+"""Opening the user's own agent (Claude Code): the command, the job file, and the jobs it gets."""
 
-import json
 import os
 import signal
 import time
@@ -36,13 +35,6 @@ def test_claude_code_opens_with_edits_allowed_and_no_shell(opened, tmp_path):
     assert opened["cwd"] == tmp_path and opened["job"] == "THE JOB"
 
 
-def test_antigravity_allows_edits_and_no_commands(opened, tmp_path):
-    agents.open_session("antigravity", "THE JOB", tmp_path, "gemini-4-hydrogen-medium")
-    assert opened["command"][:4] == ["/bin/agy", "--mode", "accept-edits", "--settings"]
-    assert json.loads(opened["command"][4]) == {"permissions": {"deny": ["command(*)"]}}
-    assert opened["command"][5:] == ["--model", "gemini-4-hydrogen-medium", "--prompt-interactive", agents.REQUEST]
-
-
 def test_agents_never_get_the_apps_api_key(opened, tmp_path):
     online.use_key("sk-ant-the-apps-key")
     agents.open_session("claude-code", "THE JOB", tmp_path, "opus")
@@ -72,7 +64,7 @@ def test_closing_the_terminal_still_removes_the_job_file(monkeypatch, tmp_path):
     monkeypatch.setattr(agents.subprocess, "Popen", Process)
     before = signal.getsignal(signal.SIGHUP)
     with pytest.raises(SystemExit):
-        agents.open_session("antigravity", "THE JOB", tmp_path)
+        agents.open_session("claude-code", "THE JOB", tmp_path)
     assert not (tmp_path / agents.JOB_FILE).exists() and signal.getsignal(signal.SIGHUP) == before
 
 
@@ -80,8 +72,8 @@ def test_an_agent_that_cant_start(monkeypatch, tmp_path):
     def missing(command, cwd):
         raise FileNotFoundError(2, "No such file or directory", command[0])
     monkeypatch.setattr(agents.subprocess, "Popen", missing)
-    with pytest.raises(cap.CaptionError, match="Antigravity CLI didn't open"):
-        agents.open_session("antigravity", "THE JOB", tmp_path)
+    with pytest.raises(cap.CaptionError, match="Claude Code didn't open"):
+        agents.open_session("claude-code", "THE JOB", tmp_path)
     assert not (tmp_path / agents.JOB_FILE).exists()
 
 
@@ -107,6 +99,4 @@ def test_the_checking_job():
 def test_models():
     assert agents.model_name("claude-code", "haiku") == "Claude Haiku"
     assert agents.AGENTS["claude-code"].default_model == "opus"
-    assert agents.model_name("antigravity", "gemini-4-hydrogen-medium") == "Gemini 4 Hydrogen"
-    assert agents.AGENTS["antigravity"].default_model == "gemini-4-hydrogen-medium"  # works on every plan
-    assert list(agents.AGENTS) == ["claude-code", "antigravity"]
+    assert list(agents.AGENTS) == ["claude-code"]  # no Google agents: their terms forbid training on the output

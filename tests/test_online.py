@@ -144,11 +144,9 @@ def test_the_real_sdk_sends_what_we_expect(tmp_path):
     assert opus_beta == "server-side-fallback-2026-07-01" and opus_body["fallbacks"] == "default"
 
 
-def test_cost_estimates():
-    assert online.cost_per_100("claude-haiku-5-5") == pytest.approx(0.09)
-    assert online.cost_per_100("claude-opus-5-5") == pytest.approx(3.60)
-    assert online.cost_per_100("claude-haiku-5-5", "check") > online.cost_per_100("claude-haiku-5-5")
+def test_model_names():
     assert online.model_name("claude-sonnet-5-5") == "Claude Sonnet 5.5"
+    assert online.model_name("claude-new-model") == "claude-new-model"
 
 
 def test_saved_key(monkeypatch):

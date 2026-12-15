@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import webbrowser
 from pathlib import Path
 
 import questionary
@@ -23,6 +24,12 @@ import captioner as cap
 import online
 
 OLLAMA_DOWNLOAD = "https://ollama.com/download"
+OLLAMA_VISION_MODELS = "https://ollama.com/search?c=vision"
+# Vision models tested with lora-captioner, offered first when downloading one.
+TESTED_MODELS = {
+    "qwen2.5vl:7b": "about 6 GB, fits most graphics cards",
+    "qwen3.8:27b": "about 18 GB, more accurate, needs a big graphics card",
+}
 GUIDE_EXAMPLE = cap.GUIDES_DIR / "flux2.md"
 GUIDE_HOWTO = cap.GUIDES_DIR / "README.md"
 STYLE = questionary.Style([
@@ -30,6 +37,7 @@ STYLE = questionary.Style([
     ("highlighted", "fg:#e0a84b bold"), ("answer", "fg:#7fb4ff"), ("disabled", "fg:#6c717a italic"),
 ])
 BACK = "__back__"
+DOWNLOAD, FIND = "__download__", "__find__"
 
 
 class UI:
@@ -180,8 +188,12 @@ class App:
         if settings.writer in agents.AGENTS:
             return self.agent_write(settings, guide, instruction, overwrite, only)
         self.ui.say("")
-        return cap.caption_folder(self.writer, settings.images_dir, settings.output_dir, guide=guide,
-                                  instruction=instruction, trigger=settings.trigger, overwrite=overwrite, only=only)
+        try:
+            return cap.caption_folder(self.writer, settings.images_dir, settings.output_dir, guide=guide,
+                                      instruction=instruction, trigger=settings.trigger, overwrite=overwrite,
+                                      only=only)
+        finally:
+            cap.release(self.writer)  # don't keep the GPU busy after captioning
 
     def check(self, settings: cap.Settings, guide: str, only: set[str] | None) -> cap.CheckResult:
         if settings.checker in agents.AGENTS:
@@ -253,8 +265,7 @@ class App:
             if result.flagged:
                 choices.append(Choice(f"Redo the {len(result.flagged)} flagged caption(s)", "redo"))
             if settings.checker != "none" and (check is None or check.checked < total):
-                cost = estimate(settings.check_model, "check", total) if settings.checker == "claude" \
-                    else f"uses {agents.AGENTS[settings.checker].account}"
+                cost = "pay per use" if settings.checker == "claude" else f"uses {agents.AGENTS[settings.checker].account}"
                 choices.append(Choice(f"Check all {total} captions with {checker}   {cost}", "check-all"))
             if settings.base_model == "flux2":
                 choices.append(Choice("Make an AI-Toolkit config for this dataset", "ai-toolkit"))
@@ -329,9 +340,9 @@ class App:
         ]
         if settings.instruction:
             lines.append(f"    Extra        {settings.instruction[:70]}")
-        checked = who(settings.checker, settings.check_model, "check", count) if settings.checker != "none" \
+        checked = who(settings.checker, settings.check_model) if settings.checker != "none" \
             else "nobody (words the guide leaves out are flagged)"
-        lines += [f"    Written by   {who(settings.writer, settings.model, 'write', count)}",
+        lines += [f"    Written by   {who(settings.writer, settings.model)}",
                   f"    Checked by   {checked}",
                   f"    Saved to     {short(settings.output_dir)}"]
         if done:
@@ -446,7 +457,10 @@ class App:
             converter = self.converter(settings)
             if converter:
                 self.ui.say(f"  Turning {path.name} into a guide with {converter.label}...")
-                guide = cap.convert_guideline(converter, raw)
+                try:
+                    guide = cap.convert_guideline(converter, raw)
+                finally:
+                    cap.release(converter)
         except cap.CaptionError as error:
             self.ui.say(f"  {error}")
         if guide:
@@ -476,8 +490,7 @@ class App:
             choices = [
                 Choice("A model on this computer (Ollama)   free, and the images stay here", "local"),
                 *agent_choices("write them"),
-                Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5'))} to "
-                       f"{dollars(online.cost_per_100('claude-opus-5-5'))} per 100 images", "claude"),
+                Choice("Claude API, pay per use   runs on its own", "claude"),
                 Choice("Codex", "later", disabled="coming soon"),
                 back(),
             ]
@@ -522,8 +535,7 @@ class App:
         while True:
             choices = [
                 *agent_choices("look at every image", leave_out=settings.writer),  # the writer already did
-                Choice(f"Claude API, pay per image   about {dollars(online.cost_per_100('claude-haiku-5-5', 'check'))}"
-                       f" to {dollars(online.cost_per_100('claude-opus-5-5', 'check'))} per 100 images", "claude"),
+                Choice("Claude API, pay per use   runs on its own", "claude"),
                 Choice("Codex", "later", disabled="coming soon"),
                 back(),
             ]
@@ -549,10 +561,9 @@ class App:
                               default=current if current in agent.models else agent.default_model)
 
     def ask_claude_model(self, job: str, current: str) -> str:
-        notes = {"claude-opus-5-5": "most accurate · ", "claude-haiku-5-5": "fastest · "}
-        choices = [Choice(f"{online.model_name(model)}   {notes.get(model, '')}"
-                          f"about {dollars(online.cost_per_100(model, job))} per 100 images", model)
-                   for model in online.CLAUDE_MODELS]
+        notes = {"claude-opus-5-5": "most accurate", "claude-haiku-5-5": "fastest, costs the least"}
+        choices = [Choice(f"{name}   {notes[model]}" if model in notes else name, model)
+                   for model, name in online.CLAUDE_MODELS.items()]
         task = "write" if job == "write" else "check"
         return self.ui.select(f"Which Claude model should {task} the captions?", [*choices, back()],
                               default=current if current in online.CLAUDE_MODELS else online.DEFAULT_CLAUDE)
@@ -584,31 +595,60 @@ class App:
             return True
 
     def ask_local_model(self, settings: cap.Settings):
-        """The Ollama model that writes. BACK when there's none to use, so another writer can be picked."""
+        """The Ollama model that writes: one it has, or a new download. BACK to pick another writer."""
         if not self.ensure_ollama():
             return BACK
-        models = cap.vision_models(self.client)
-        if not models:
-            question = f"There's no model that can read images yet. Download {cap.DEFAULT_MODEL} (about 6 GB)?"
-            if not self.ui.confirm(question):
-                self.ui.say(f"  You can download it later with: ollama pull {cap.DEFAULT_MODEL}")
-                return BACK
-            self.download(cap.DEFAULT_MODEL)
+        while True:
             models = cap.vision_models(self.client)
             if not models:
+                self.ui.say("  There's no model on this computer that can read images yet.")
+                answer = self.download_model()
+            else:
+                names = [name for name, _ in models]
+                self.ui.say("  Bigger models write more accurate captions; smaller ones are faster.")
+                choices = [Choice(f"{name}   {size / 1e9:.0f} GB", name) for name, size in models]
+                choices += [Choice("Download another model", DOWNLOAD), back()]
+                default = settings.model if settings.model in names else names[0]
+                answer = self.ui.select("Which model should write the captions?", choices, default=default)
+                if answer == DOWNLOAD:
+                    answer = self.download_model()
+                    if answer == BACK:
+                        continue  # back to the models on this computer
+            if answer == BACK:
                 return BACK
-        names = [name for name, _ in models]
-        if len(names) == 1:
-            settings.model = names[0]
-            self.ui.say(f"  Captions will be written by {settings.model}.")
+            settings.model = answer
             return
-        self.ui.say("  Bigger models write more accurate captions; smaller ones are faster.")
-        choices = [Choice(f"{name}   {size / 1e9:.0f} GB", name) for name, size in models]
-        default = settings.model if settings.model in names else names[0]
-        answer = self.ui.select("Which model should write the captions?", [*choices, back()], default=default)
-        if answer == BACK:
-            return BACK
-        settings.model = answer
+
+    def download_model(self) -> str:
+        """Download a model that can read images, from the tested ones or any on ollama.com. Its name, or BACK."""
+        while True:
+            have = {name for name, _ in cap.vision_models(self.client)}
+            choices = [Choice(f"{name}   {note}", name) for name, note in TESTED_MODELS.items() if name not in have]
+            choices += [Choice("Find one on ollama.com   opens Ollama's list of vision models in your browser", FIND),
+                        back()]
+            choice = self.ui.select("Which model do you want to download?", choices)
+            if choice == BACK:
+                return BACK
+            name = choice
+            if choice == FIND:
+                open_page(OLLAMA_VISION_MODELS)
+                self.ui.say(f"  Ollama's vision models: {OLLAMA_VISION_MODELS}")
+                typed = self.ui.text("Type the name of the one you want, for example qwen3.8:27b "
+                                     "(Enter alone goes back):").strip()
+                if not typed:
+                    continue
+                name = typed.split()[-1]  # "ollama run qwen3.8:27b", copied from the page, works too
+            try:
+                self.download(name)
+            except Exception as error:  # a name Ollama doesn't know, no connection, ...
+                self.ui.say(f"  Couldn't download {name}: {error}")
+                continue
+            name = name if ":" in name else f"{name}:latest"
+            if name in {have for have, _ in cap.vision_models(self.client)}:
+                self.ui.say(f"  Downloaded {name}.")
+                return name
+            self.ui.say(f"  {name} can't read images, so it can't write captions. Choose one with the vision tag. "
+                        f"(To delete it: ollama rm {name})")
 
     def ask_trigger(self, settings: cap.Settings):
         choices = [Choice("[trigger] placeholder, AI-Toolkit fills it in (recommended)", cap.DEFAULT_TRIGGER),
@@ -724,6 +764,10 @@ def start_ollama() -> None:
     subprocess.Popen([str(executable), "serve"], **options)
 
 
+def open_page(url: str) -> None:
+    webbrowser.open(url)
+
+
 def open_folder(path: Path) -> None:
     if sys.platform == "darwin":
         subprocess.run(["open", str(path)], check=False)
@@ -776,13 +820,16 @@ def doer(kind: str, model: str) -> str:
 
 
 def agent_choices(what: str, leave_out: str = "") -> list[Choice]:
-    """A choice for each agent that's installed. With none, one choice says what to install."""
-    choices = [Choice(f"{agent.name}, with {agent.account}   opens here to {what}", kind)
-               for kind, agent in agents.AGENTS.items() if kind != leave_out and agents.installed(kind)]
-    if choices or leave_out in agents.AGENTS:
-        return choices
-    names = ", ".join(agent.name for agent in agents.AGENTS.values())
-    return [Choice(f"An AI agent with your plan ({names})", "agent", disabled="install one first")]
+    """A choice for each agent, except the one that already wrote; one that isn't installed says so."""
+    choices = []
+    for kind, agent in agents.AGENTS.items():
+        if kind == leave_out:
+            continue
+        if agents.installed(kind):
+            choices.append(Choice(f"{agent.name}, with {agent.account}   opens here to {what}", kind))
+        else:
+            choices.append(Choice(f"{agent.name}, with {agent.account}", kind, disabled=f"install {agent.name} first"))
+    return choices
 
 
 def offered(choices: list[Choice]) -> list[str]:
@@ -793,21 +840,11 @@ def back() -> Choice:
     return Choice("Back", BACK)
 
 
-def dollars(amount: float) -> str:
-    return "under $0.01" if amount < 0.01 else f"${amount:.2f}"
-
-
-def estimate(model: str, job: str, count: int) -> str:
-    """Rough cost of `count` images with a Claude model."""
-    amount = online.cost_per_100(model, job) * count / 100
-    return "under $0.01" if amount < 0.01 else f"about ${amount:.2f}"
-
-
-def who(kind: str, model: str, job: str, count: int) -> str:
+def who(kind: str, model: str) -> str:
     if kind in agents.AGENTS:
         return f"{doer(kind, model)}, with {agents.AGENTS[kind].account}"
     if kind == "claude":
-        return f"{online.model_name(model)}, Claude API ({estimate(model, job, count)})"
+        return f"{online.model_name(model)}, Claude API"
     return f"{model} on this computer"
 
 

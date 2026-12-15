@@ -19,18 +19,11 @@ from PIL import Image
 
 from captioner import CaptionError
 
-# id: (name, $ per million input tokens, $ per million output tokens)
-CLAUDE_MODELS = {
-    "claude-opus-5-5": ("Claude Opus 5.5", 4.00, 20.00),
-    "claude-sonnet-5-5": ("Claude Sonnet 5.5", 2.00, 10.00),
-    "claude-haiku-5-5": ("Claude Haiku 5.5", 0.10, 0.50),
-}
+CLAUDE_MODELS = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5",
+                 "claude-haiku-5-5": "Claude Haiku 5.5"}
 DEFAULT_CLAUDE = "claude-opus-5-5"
 # These models can hand a declined request to another model in the same call.
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
-# Tokens per image measured in testing (image, guide, caption, answer and some thinking).
-TOKENS_PER_IMAGE = {"write": (3000, 1200), "check": (3300, 2100)}
-
 MAX_SIDE = 1568          # smaller images cost fewer tokens
 MAX_BYTES = 3_750_000    # stays under the 5 MB image limit once base64-encoded
 KEY_FILE = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "lora-captioner" / "anthropic-api-key"
@@ -42,14 +35,7 @@ SIGN_IN_HELP = (
 
 
 def model_name(model: str) -> str:
-    return CLAUDE_MODELS.get(model, (model,))[0]
-
-
-def cost_per_100(model: str, job: str = "write") -> float:
-    """Rough cost of 100 images, from token counts measured in testing."""
-    _, input_price, output_price = CLAUDE_MODELS.get(model, ("", 0.0, 0.0))
-    tokens_in, tokens_out = TOKENS_PER_IMAGE[job]
-    return 100 * (tokens_in * input_price + tokens_out * output_price) / 1_000_000
+    return CLAUDE_MODELS.get(model, model)
 
 
 def prepare_image(path: Path) -> tuple[str, bytes]:
